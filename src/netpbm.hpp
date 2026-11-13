@@ -20,11 +20,11 @@
 
         static uint32_t read_next_int(std::ifstream& stream) {
             char ch;
-            while (stream >> std::ws) { // Пропускаем пробельные символы
+            while (stream >> std::ws) { // skip whitespace
                 ch = stream.peek();
                 if (ch == '#') {
                     std::string dummy;
-                    std::getline(stream, dummy); // Скидываем комментарий до конца строки
+                    std::getline(stream, dummy); // drop the comment up to the end of the line
                 } else {
                     uint32_t value;
                     if (stream >> value) {
@@ -39,7 +39,7 @@
         Netpbm(const std::string filename) : in(filename, std::ios::binary) {
             in.exceptions(std::ios::failbit | std::ios::badbit | std::ios::eofbit);
             std::string type_str;
-            in >> type_str; // Читаем первый токен (например, P6)
+            in >> type_str; // first token (e.g. P6)
 
             if (type_str.size() != 2 || type_str[0] != 'P')
                 throw std::invalid_argument("Invalid PPM format\nuse: ffmpeg -i input.png -pix_fmt rgb24 output.ppm");
@@ -47,7 +47,7 @@
             width = read_next_int(in);
             height = read_next_int(in);
             maxvalue = read_next_int(in);
-            // Спецификация Netpbm: строго ОДИН пробельный символ после maxvalue перед бинарными данными
+            // Netpbm spec: exactly ONE whitespace character after maxval, before the binary data
             char dummy_space;
             in.get(dummy_space);
         }

@@ -5,7 +5,7 @@
 
 namespace conv {
 
-// --- Константы для convert_to_plannar_line_8to16_48 ---
+// --- Constants for convert_to_plannar_line_8to16_48 ---
 alignas(32) static const uint8_t LCPI0_0[] = {
     255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255,
     0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0
@@ -37,7 +37,7 @@ alignas(16) static const uint8_t LCPI0_8[] = {
     2, 5, 8, 11, 14, 128, 128, 128, 128, 128, 0, 3, 6, 9, 12, 15
 };
 
-// --- Константы для convert_from_plannar_line_16to8_48 ---
+// --- Constants for convert_from_plannar_line_16to8_48 ---
 alignas(16) static const uint8_t LCPI1_1[] = {
     128, 0, 6, 128, 0, 7, 128, 0, 8, 128, 0, 9, 128, 0, 10, 128
 };
@@ -62,7 +62,7 @@ alignas(16) static const uint8_t LCPI1_7[] = {
     10, 128, 128, 11, 128, 128, 12, 128, 128, 13, 128, 128, 14, 128, 128, 15
 };
 
-// Функция 1: Прямое преобразование (упакованные 8-bit в планарные 16-bit)
+// Forward: 16 packed 8-bit RGB pixels -> three planar 16-bit rows (U, V, Y)
 void convert_to_plannar_line_8to16_48(const unsigned char* src, short* dst1, short* dst2, short* dst3) {
     simde__m256i ymm0 = simde_mm256_loadu_si256((const simde__m256i*)src);
     simde__m256i ymm1 = simde_mm256_castsi128_si256(simde_mm_loadu_si128((const simde__m128i*)(src + 32)));
@@ -114,11 +114,11 @@ void convert_to_plannar_line_8to16_48(const unsigned char* src, short* dst1, sho
     simde_mm256_storeu_si256((simde__m256i*)dst3, ymm0);
 }
 
-// Функция 2: Обратное преобразование (планарные 16-bit обратно в упакованные 8-bit)
+// Inverse: three planar 16-bit rows -> 16 packed 8-bit RGB pixels
 void convert_from_plannar_line_16to8_48(unsigned char* dst, const short* src1, const short* src2, const short* src3) {
     simde__m256i ymm0 = simde_mm256_loadu_si256((const simde__m256i*)src1);
-    simde__m256i ymm1 = simde_mm256_loadu_si256((const simde__m256i*)src3); // Передается через rcx
-    simde__m256i ymm2 = simde_mm256_loadu_si256((const simde__m256i*)src2); // Передается через rdx
+    simde__m256i ymm1 = simde_mm256_loadu_si256((const simde__m256i*)src3);
+    simde__m256i ymm2 = simde_mm256_loadu_si256((const simde__m256i*)src2);
 
     simde__m256i ymm3 = simde_mm256_add_epi16(ymm0, ymm2);
     ymm3 = simde_mm256_srai_epi16(ymm3, 2);
