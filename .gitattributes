@@ -1,0 +1,26 @@
+# Нормализация переводов строк: в репозитории всегда LF,
+# при checkout — родные для ОС. Убирает диффы «весь файл изменён» из-за CRLF.
+* text=auto eol=lf
+
+# Явные текстовые
+*.cpp  text eol=lf
+*.hpp  text eol=lf
+*.h    text eol=lf
+*.c    text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.sh   text eol=lf
+CMakeLists.txt text eol=lf
+
+# Бинарные — не трогать никогда
+*.ppm  binary
+*.png  binary
+*.jpg  binary
+*.pln  binary
+*.pls  binary
+*.lrn  binary
+*.tar  binary
+*.gz   binary
+*.zip  binary
+*.com  binary
+palic-2r-linux-* binary
