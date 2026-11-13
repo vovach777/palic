@@ -1,51 +1,67 @@
 // PALIC — a small, fast lossless image codec for 8-bit RGB images (PPM P6).
 //
-// Pipeline (each of the three planes is coded independently):
+// Pipeline:
 //
-//   RGB --> reversible colour transform (RCT):  U = R - G,  V = B - G,  Y = G + ((U + V) >> 2)
-//       --> MED prediction (the LOCO-I / JPEG-LS median edge detector), residual wrapped
-//           to 9 bits for U and V and to 8 bits for Y, then zigzag-mapped to an unsigned value z
-//       --> z is split into a symbol and raw mantissa bits:
-//               symbol   s = bit width of z (0..9)
-//               mantissa     the s-1 bits of z below its leading one (none for s <= 1)
+//   RGB --> reversible colour transform (RCT):  U = R - G,  V = B - G,  Y = G + ((U + V + 2) >> 2),
+//           then V -= U >> 2 (removes part of the U/V correlation; V stays within -255..255)
+//       --> MED prediction (the LOCO-I / JPEG-LS median edge detector) on the whole image,
+//           residual wrapped to 9 bits for U and V and to 8 bits for Y, then zigzag-mapped to
+//           an unsigned value z
+//       --> two coded planes:
+//               chroma  S = zU + zV (0..1022), plus zU inside 0..S as a truncated binary code
+//               luma    zY (0..255)
+//       --> every value is split into a symbol and raw mantissa bits:
+//               symbol   s = bit width of the value (0..10)
+//               mantissa     the s-1 bits below its leading one (none for s <= 1)
 //       --> the symbols are coded with 4-way interleaved rANS (64-bit state, 32-bit words);
-//           the mantissa bits are pushed into the same rANS state as raw bits.
+//           the mantissa bits and the zU bits are pushed into the same rANS state as raw bits.
 //
-// Modelling is semi-static: the plane is cut into windows of W = 2^w symbols, and each window
-// carries its own histogram (quantised so that the frequencies add up to exactly W). The
-// histogram follows the image: screenshots get windows full of zeros, photos get smooth noise.
+// Modelling is semi-static and local. The residuals are visited tile by tile (tiles of 64 x 64
+// pixels, raster order inside a tile), and the stream is cut into windows of 4096 = 64 * 64
+// values: a full tile is exactly one window. Each window carries its own histogram, which is the
+// exact symbol count of the window: the frequencies add up to 4096 = 2^12 by construction, so
+// nothing needs to be normalised. Tiles change only the order of the residuals; the prediction
+// runs across tile borders, so tiles have no seams.
 //
-// File format "LRN1" (all integers little-endian):
+// Bands: the image is cut into bands of 512 rows (8 rows of tiles). A band is coded on its own:
+// its first row is predicted like row 0 of an image (from the left), and it has its own streams
+// and rANS states. The header indexes the streams of every band, so bands can be compressed and
+// decompressed in parallel. The seam costs one row in 512.
 //
-//   offset  size  field
-//   0       4     magic "LRN1"
-//   4       2     width
-//   6       2     height
-//   8       1     w, log2 of the window size (12..15)
-//   9       3x4   number of 32-bit words in each plane stream (U, V, Y)
-//   21      ...   the three plane streams, one after another
+// File format "LRN2" (all integers little-endian):
 //
-// A plane stream holds the four final rANS states (high word first), then the words the
-// encoder emitted, in decoding order. Each window starts with its histogram, followed by its
-// symbols. The histogram is coded through state A, the symbols round-robin through A, B, C, D.
+//   offset  size    field
+//   0       4       magic "LRN2"
+//   4       2       width
+//   6       2       height
+//   8       8 * nb  index: for each of the nb = ceil(height / 512) bands, the number of 32-bit
+//                   words in its chroma stream, then in its luma stream
+//   ...             the streams, band by band: chroma, then luma
+//
+// A stream holds the four final rANS states (high word first), then the words the encoder
+// emitted, in decoding order. Each window starts with its histogram, followed by its values.
+// The histogram is coded through state A, the values round-robin through A, B, C, D.
 //
 // Usage:
-//   palic c in.ppm out.lrn [-w 12..15] [-t 1|3]    compress
-//   palic d in.lrn out.ppm [-t 1|3]                decompress
-//   palic bench [-w N] [-t T] a.ppm b.ppm ...      compress + decompress + verify, print bpp and MB/s
+//   palic c in.ppm out.lrn [-t N]              compress
+//   palic d in.lrn out.ppm [-t N]              decompress
+//   palic bench [-t N] a.ppm b.ppm ...         compress + decompress + verify, print bpp and MB/s
 //
-// -t 3 codes the three planes on three threads.
+// -t N: N threads, each takes whole bands (default 1).
 
 #include <smmintrin.h>  // SSE4.1
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -55,8 +71,17 @@
 
 namespace palic {
 
-// Number of symbols: the residual wraps to 9 bits, so z < 512 and its bit width is 0..9.
-constexpr int kNumSymbols = 10;
+// Tiles of kTile x kTile pixels; a window is one full tile: W = 2^kWindowLog values.
+// Bands of kBand rows are coded independently (a whole number of tile rows).
+constexpr int kTile = 64;
+constexpr int kBand = 512;
+static_assert(kBand % kTile == 0, "a band is a whole number of tile rows");
+constexpr int kWindowLog = 12;
+constexpr uint32_t kWindow = 1u << kWindowLog;
+static_assert(kTile * kTile == int(kWindow), "a full tile is one window");
+
+// Number of symbols: S = zU + zV <= 1022, so the bit width of any value is 0..10.
+constexpr int kNumSymbols = 11;
 
 // rANS lower bound: the state is kept in [L, 2^63) between operations.
 constexpr uint64_t L = uint64_t(1) << 31;
@@ -75,7 +100,7 @@ static inline uint64_t mulhi64(uint64_t a, uint64_t b) {
 // ============================================================================================
 // rANS encoder
 //
-// The encoder runs backwards (last symbol first), so the decoder can read forwards. Emitted
+// The encoder runs backwards (last value first), so the decoder can read forwards. Emitted
 // 32-bit words are written into a buffer from its end towards its start ("*--out = word"); when
 // the encoder is done, the buffer is already in decoding order and needs no reversal.
 // ============================================================================================
@@ -100,18 +125,18 @@ struct EncSymbol {
     uint64_t rcp;    // fixed-point reciprocal of freq
     uint64_t x_max;  // renormalise when x >= x_max
     uint32_t bias;   // start (plus a correction when freq == 1)
-    uint32_t cmpl;   // 2^w - freq
+    uint32_t cmpl;   // W - freq
     int shift;
 };
 
-static void enc_symbol_init(EncSymbol& s, uint32_t start, uint32_t freq, int w) {
-    s.x_max = (uint64_t(freq) << (63 - w));
-    s.cmpl = (1u << w) - freq;
+static void enc_symbol_init(EncSymbol& s, uint32_t start, uint32_t freq) {
+    s.x_max = uint64_t(freq) << (63 - kWindowLog);
+    s.cmpl = kWindow - freq;
     if (freq < 2) {
         // freq == 1: x / 1 = x; rcp = 2^64 - 1 with shift 0 gives mulhi = x - 1, the bias fixes it.
         s.rcp = ~uint64_t(0);
         s.shift = 0;
-        s.bias = start + (1u << w) - 1;
+        s.bias = start + kWindow - 1;
         return;
     }
     int shift = 0;  // ceil(log2(freq))
@@ -136,34 +161,46 @@ static inline void enc_value(uint64_t& x, const EncSymbol* syms, uint32_t s, uin
     const EncSymbol& e = syms[s];
     enc_renorm(x, e.x_max, out);
     const uint64_t q = mulhi64(x, e.rcp) >> e.shift;  // q = x / freq
-    x = x + e.bias + q * e.cmpl;                       // x = (x / freq) * 2^w + x % freq + start
+    x = x + e.bias + q * e.cmpl;                       // x = (x / freq) * W + x % freq + start
+}
+
+// Truncated binary code of v in [0, m): with k = floor(log2 m) and u = 2^(k+1) - m, the values
+// v < u take k bits and the others take k + 1 bits (as t = v + u). It is pushed before the value
+// it belongs to, so the decoder reads it right after that value. One write of k or k + 1 bits:
+// a long code keeps t >> 1 in its low k bits and t & 1 above them, so the decoder can look at
+// the k-bit prefix first without a branch.
+static inline void enc_split(uint64_t& x, uint32_t v, uint32_t m, uint32_t*& out) {
+    const int k = int(bit_width(m)) - 1;
+    const uint32_t u = (2u << k) - m;
+    const uint32_t is_long = v >= u;
+    const uint32_t t = v + u;
+    const uint32_t code = is_long ? ((t >> 1) | ((t & 1) << k)) : v;
+    enc_bits(x, code, k + int(is_long), out);
 }
 
 // ============================================================================================
 // Window histogram
 //
-// The frequencies of one window add up to W = 2^w. Each frequency is sent as a 1-bit flag
-// "is zero" followed, if non-zero, by the value in just enough bits to hold what is left of W.
-// The list stops as soon as nothing is left; the last symbol (9) takes the remainder and is
-// never sent.
+// The frequencies of one window add up to W. Each frequency is sent as a 1-bit flag "is zero"
+// followed, if non-zero, by the value in just enough bits to hold what is left of W. The list
+// stops as soon as nothing is left; the last symbol takes the remainder and is never sent.
 // ============================================================================================
 
 struct Histogram {
     uint32_t start[kNumSymbols + 1];  // cumulative frequencies
     uint32_t freq[kNumSymbols];
-    // Decoder only: the upper bound of each symbol's slot, start[s + 1], for symbols 0..8,
-    // then W. Stored XOR 0x8000 so that a signed 16-bit SIMD compare acts as an unsigned one.
+    // Decoder only: the upper bound of each symbol's slot, start[s + 1], for every symbol but the
+    // last, then W. Stored XOR 0x8000 so that a signed 16-bit SIMD compare acts as an unsigned one.
     alignas(16) uint16_t bound[16];
 };
 
-// Written backwards, through state A, after the window's symbols.
-static void enc_histogram(const Histogram& h, int w, uint64_t& x, uint32_t*& out) {
-    const uint32_t W = 1u << w;
+// Written backwards, through state A, after the window's values.
+static void enc_histogram(const Histogram& h, uint64_t& x, uint32_t*& out) {
     int m = 0;  // number of entries sent: up to the first one whose start reaches W
-    while (m < kNumSymbols - 1 && h.start[m] < W) ++m;
+    while (m < kNumSymbols - 1 && h.start[m] < kWindow) ++m;
     for (int i = m - 1; i >= 0; --i) {
         const uint32_t f = h.freq[i];
-        const uint32_t left = W - h.start[i];  // what is left of W before this entry
+        const uint32_t left = kWindow - h.start[i];  // what is left of W before this entry
         if (f) enc_bits(x, f, int(bit_width(left)), out);
         enc_bits(x, f == 0, 1, out);
     }
@@ -184,9 +221,8 @@ static inline uint32_t dec_bits(uint64_t& x, int n, const uint32_t*& in) {
     return v;
 }
 
-static void dec_histogram(Histogram& h, int w, uint64_t& x, const uint32_t*& in) {
-    const uint32_t W = 1u << w;
-    uint32_t left = W, cum = 0;
+static void dec_histogram(Histogram& h, uint64_t& x, const uint32_t*& in) {
+    uint32_t left = kWindow, cum = 0;
     for (int i = 0; i < kNumSymbols - 1; ++i) {
         h.start[i] = cum;
         uint32_t f = 0;
@@ -198,21 +234,23 @@ static void dec_histogram(Histogram& h, int w, uint64_t& x, const uint32_t*& in)
     h.start[kNumSymbols - 1] = cum;
     h.freq[kNumSymbols - 1] = left;
     for (int i = 0; i < 16; ++i) {
-        const uint32_t b = i < kNumSymbols - 1 ? h.start[i + 1] : W;
+        const uint32_t b = i < kNumSymbols - 1 ? h.start[i + 1] : kWindow;
         h.bound[i] = uint16_t(b ^ 0x8000);
     }
 }
 
-// Decode one value. The symbol is found without a search loop: the slot r = x mod W is compared
-// with all 16 bounds at once, and the symbol is the number of bounds <= r.
+// Decode one value (and, with SPLIT, its zU part). The symbol is found without a search loop:
+// the slot r = x mod W is compared with all 16 bounds at once, and the symbol is the number of
+// bounds <= r.
+template <bool SPLIT>
 static inline void dec_value(uint64_t& x, const Histogram& h, __m128i bound_lo, __m128i bound_hi,
-                             int w, const uint32_t*& in, uint16_t* dst) {
-    const uint32_t r = uint32_t(x) & ((1u << w) - 1);
+                             const uint32_t*& in, uint16_t* dst, uint16_t* split) {
+    const uint32_t r = uint32_t(x) & (kWindow - 1);
     const __m128i rv = _mm_set1_epi16(short(r ^ 0x8000));
     const __m128i gt = _mm_packs_epi16(_mm_cmpgt_epi16(bound_lo, rv), _mm_cmpgt_epi16(bound_hi, rv));
     const uint32_t s = 16 - __builtin_popcount(uint32_t(_mm_movemask_epi8(gt)));
 
-    x = h.freq[s] * (x >> w) + r - h.start[s];
+    x = h.freq[s] * (x >> kWindowLog) + r - h.start[s];
     dec_renorm(x, in);
 
     uint32_t z = s;  // s = 0 -> z = 0, s = 1 -> z = 1
@@ -221,57 +259,83 @@ static inline void dec_value(uint64_t& x, const Histogram& h, __m128i bound_lo, 
         z = (1u << n) + dec_bits(x, n, in);
     }
     *dst = uint16_t(z);
+
+    if (SPLIT) {  // truncated binary code of zU in [0, z], see enc_split
+        const uint32_t m = z + 1;
+        const int k = int(bit_width(m)) - 1;
+        const uint32_t u = (2u << k) - m;
+        const uint32_t prefix = uint32_t(x) & ((1u << k) - 1);  // x >= 2^31 holds k + 1 <= 10 bits
+        const uint32_t is_long = prefix >= u;
+        const uint32_t t = (prefix << 1) | (uint32_t(x >> k) & 1);
+        *split = uint16_t(is_long ? t - u : prefix);
+        x >>= k + int(is_long);
+        dec_renorm(x, in);
+    }
 }
 
 // ============================================================================================
-// One plane: zigzag values <-> word stream
+// One plane: values <-> word stream
 //
 // Four interleaved states: value i of the plane goes to state A, B, C, D for i mod 4 = 0..3.
 // W is a multiple of 4, so every window starts on A; the histogram goes through A just before
-// the window's first value.
+// the window's first value. With split != nullptr (chroma), split[i] in 0..z[i] goes with z[i].
 // ============================================================================================
 
-static std::vector<uint32_t> encode_plane(const std::vector<uint16_t>& zz, int w) {
-    const size_t W = size_t(1) << w, n = zz.size(), num_windows = (n + W - 1) / W;
+static std::vector<uint32_t> encode_plane(const uint16_t* zz, size_t n, const uint16_t* split) {
+    const size_t num_windows = (n + kWindow - 1) / kWindow;
 
-    // Output buffer, filled from the end. A value costs at most 23 bits (8 raw + 15 rANS), so one
-    // word per value is a safe upper bound with > 30% to spare. The buffer is not zeroed: pages
+    // Output buffer, filled from the end. A value costs at most 34 bits (15 rANS + 9 mantissa +
+    // 10 split), so two words per value is a safe upper bound. The buffer is not zeroed: pages
     // that are never written cost nothing.
-    const size_t capacity = num_windows * W + 16 * num_windows + 64;
+    const size_t capacity = 2 * num_windows * kWindow + 16 * num_windows + 64;
     std::unique_ptr<uint32_t[]> buf(new uint32_t[capacity]);
     uint32_t* const end = buf.get() + capacity;
     uint32_t* out = end;
 
     uint64_t A = L, B = L, C = L, D = L;
-    std::vector<uint8_t> sym(W);
-    std::vector<uint16_t> val(W);
+    std::vector<uint8_t> sym(kWindow);
+    std::vector<uint16_t> val(kWindow), spl(kWindow);
 
     for (size_t win = num_windows; win-- > 0;) {  // last window first
-        // Symbols of this window; the last window is padded with zeros up to W.
-        const size_t base = win * W, count = std::min(W, n - base);
+        // Values of this window; the last window is padded with zeros up to W.
+        const size_t base = win * kWindow, count = std::min<size_t>(kWindow, n - base);
         for (size_t i = 0; i < count; ++i) {
             val[i] = zz[base + i];
             sym[i] = uint8_t(bit_width(val[i]));
+            spl[i] = split ? split[base + i] : 0;
         }
-        for (size_t i = count; i < W; ++i) val[i] = sym[i] = 0;
+        for (size_t i = count; i < kWindow; ++i) val[i] = sym[i] = spl[i] = 0;
 
         Histogram h{};
-        for (size_t i = 0; i < W; ++i) h.freq[sym[i]]++;
+        for (size_t i = 0; i < kWindow; ++i) h.freq[sym[i]]++;
         for (int s = 0, c = 0; s < kNumSymbols; ++s) {
             h.start[s] = c;
             c += h.freq[s];
         }
         EncSymbol syms[kNumSymbols];
         for (int s = 0; s < kNumSymbols; ++s)
-            if (h.freq[s]) enc_symbol_init(syms[s], h.start[s], h.freq[s], w);
+            if (h.freq[s]) enc_symbol_init(syms[s], h.start[s], h.freq[s]);
 
-        for (size_t i = W; i > 0; i -= 4) {  // backwards: D, C, B, A
-            enc_value(D, syms, sym[i - 1], val[i - 1], out);
-            enc_value(C, syms, sym[i - 2], val[i - 2], out);
-            enc_value(B, syms, sym[i - 3], val[i - 3], out);
-            enc_value(A, syms, sym[i - 4], val[i - 4], out);
+        if (split) {
+            for (size_t i = kWindow; i > 0; i -= 4) {  // backwards: D, C, B, A
+                enc_split(D, spl[i - 1], val[i - 1] + 1u, out);
+                enc_value(D, syms, sym[i - 1], val[i - 1], out);
+                enc_split(C, spl[i - 2], val[i - 2] + 1u, out);
+                enc_value(C, syms, sym[i - 2], val[i - 2], out);
+                enc_split(B, spl[i - 3], val[i - 3] + 1u, out);
+                enc_value(B, syms, sym[i - 3], val[i - 3], out);
+                enc_split(A, spl[i - 4], val[i - 4] + 1u, out);
+                enc_value(A, syms, sym[i - 4], val[i - 4], out);
+            }
+        } else {
+            for (size_t i = kWindow; i > 0; i -= 4) {
+                enc_value(D, syms, sym[i - 1], val[i - 1], out);
+                enc_value(C, syms, sym[i - 2], val[i - 2], out);
+                enc_value(B, syms, sym[i - 3], val[i - 3], out);
+                enc_value(A, syms, sym[i - 4], val[i - 4], out);
+            }
         }
-        enc_histogram(h, w, A, out);
+        enc_histogram(h, A, out);
     }
 
     // Final states, so that the decoder reads A, B, C, D (high word first).
@@ -284,10 +348,12 @@ static std::vector<uint32_t> encode_plane(const std::vector<uint16_t>& zz, int w
     return std::vector<uint32_t>(out, end);
 }
 
-// zz must have room for n rounded up to a whole window: the last window decodes into the padding.
-// The stream must be followed by a few spare words: renormalisation may read past its end.
-static void decode_plane(const uint32_t* in, size_t n, int w, uint16_t* zz) {
-    const size_t W = size_t(1) << w, num_windows = (n + W - 1) / W;
+// zz (and split) must have room for n rounded up to a whole window: the last window decodes into
+// the padding. The stream must be followed by a few spare words: renormalisation may read past
+// its end.
+template <bool SPLIT>
+static void decode_plane(const uint32_t* in, size_t n, uint16_t* zz, uint16_t* split) {
+    const size_t num_windows = (n + kWindow - 1) / kWindow;
 
     uint64_t st[4];
     for (auto& x : st) {
@@ -298,21 +364,49 @@ static void decode_plane(const uint32_t* in, size_t n, int w, uint16_t* zz) {
 
     Histogram h;
     for (size_t win = 0; win < num_windows; ++win) {
-        dec_histogram(h, w, A, in);
+        dec_histogram(h, A, in);
         const __m128i bound_lo = _mm_load_si128((const __m128i*)h.bound);
         const __m128i bound_hi = _mm_load_si128((const __m128i*)(h.bound + 8));
-        uint16_t* z = zz + win * W;
-        for (size_t i = 0; i < W; i += 4) {
-            dec_value(A, h, bound_lo, bound_hi, w, in, z + i);
-            dec_value(B, h, bound_lo, bound_hi, w, in, z + i + 1);
-            dec_value(C, h, bound_lo, bound_hi, w, in, z + i + 2);
-            dec_value(D, h, bound_lo, bound_hi, w, in, z + i + 3);
+        uint16_t* z = zz + win * kWindow;
+        uint16_t* sp = SPLIT ? split + win * kWindow : nullptr;
+        for (size_t i = 0; i < kWindow; i += 4) {
+            dec_value<SPLIT>(A, h, bound_lo, bound_hi, in, z + i, sp + i);
+            dec_value<SPLIT>(B, h, bound_lo, bound_hi, in, z + i + 1, sp + i + 1);
+            dec_value<SPLIT>(C, h, bound_lo, bound_hi, in, z + i + 2, sp + i + 2);
+            dec_value<SPLIT>(D, h, bound_lo, bound_hi, in, z + i + 3, sp + i + 3);
         }
     }
 }
 
 // ============================================================================================
+// Tile order
+//
+// Tiles are visited in raster order, pixels in raster order inside a tile. All tiles of a tile
+// row have the same height th, so the tile row starts at ty * kTile * width, and tile column x0
+// of it at x0 * th. Row y of the image therefore lies in the stream as segments of up to kTile
+// values, one per tile column.
+// ============================================================================================
+
+// Calls fn(x0, len, pos): pixels x0 .. x0 + len - 1 of image row y are the stream values
+// pos .. pos + len - 1.
+template <class F>
+static inline void for_each_segment(int y, int width, int height, F fn) {
+    const int ty = y / kTile, yy = y % kTile;
+    const int th = std::min(kTile, height - ty * kTile);
+    const size_t row0 = size_t(ty) * kTile * width;
+    for (int x0 = 0; x0 < width; x0 += kTile) {
+        const int tw = std::min(kTile, width - x0);
+        fn(x0, tw, row0 + size_t(x0) * th + size_t(yy) * tw);
+    }
+}
+
+// ============================================================================================
 // Colour transform, one row at a time (SIMD, 16 pixels per block)
+//
+//   U = R - G,   V = B - G,   Y = G + ((U + V + 2) >> 2),   then V -= U >> 2
+//
+// Y is floor((R + 2G + B + 2) / 4), so it stays 0..255. The final step leaves V within -255..255:
+// V - (U >> 2) <= 255 - G + ceil(G / 4) <= 255, and >= -G - ((255 - G) >> 2) >= -255.
 //
 // For rows of 16 pixels or more, the last block is shifted left to end exactly at the row end:
 // it overlaps the previous block and recomputes a few pixels, but never reads or writes past
@@ -323,15 +417,23 @@ static void rct_row(const uint8_t* rgb, int width, int16_t* u, int16_t* v, int16
     if (width < 16) {
         for (int x = 0; x < width; ++x) {
             const int R = rgb[3 * x], G = rgb[3 * x + 1], B = rgb[3 * x + 2];
-            u[x] = int16_t(R - G);
-            v[x] = int16_t(B - G);
-            y[x] = int16_t(G + ((R - G + B - G) >> 2));
+            const int U = R - G, V = B - G;
+            u[x] = int16_t(U);
+            v[x] = int16_t(V - (U >> 2));
+            y[x] = int16_t(G + ((U + V + 2) >> 2));
         }
         return;
     }
+    // The SIMD block gives U, V and Y0 = G + ((U + V) >> 2); finish the transform in place
+    // (a separate pass over the row, so that overlapping tail blocks see untouched values).
     for (int x = 0; x < width; x += 16) {
         const int xs = std::min(x, width - 16);
         conv::convert_to_plannar_line_8to16_48(rgb + 3 * xs, u + xs, v + xs, y + xs);
+    }
+    for (int x = 0; x < width; ++x) {
+        const int16_t s = int16_t(u[x] + v[x]);
+        y[x] = int16_t(y[x] - (s >> 2) + ((s + 2) >> 2));  // round: (U + V) >> 2 -> (U + V + 2) >> 2
+        v[x] = int16_t(v[x] - (u[x] >> 2));
     }
 }
 
@@ -352,13 +454,15 @@ static constexpr ShuffleMasks make_shuffle_masks() {
 }
 static constexpr ShuffleMasks kShuffle = make_shuffle_masks();
 
-// Inverse RCT of 16 pixels: G = Y - ((U + V) >> 2), R = U + G, B = V + G.
+// Inverse RCT of 16 pixels: V += U >> 2, G = Y - ((U + V + 2) >> 2), R = U + G, B = V + G.
 static inline void irct16(const int16_t* u, const int16_t* v, const int16_t* y, uint8_t* out) {
+    const __m128i two = _mm_set1_epi16(2);
     const __m128i u0 = _mm_loadu_si128((const __m128i*)u), u1 = _mm_loadu_si128((const __m128i*)(u + 8));
-    const __m128i v0 = _mm_loadu_si128((const __m128i*)v), v1 = _mm_loadu_si128((const __m128i*)(v + 8));
     const __m128i y0 = _mm_loadu_si128((const __m128i*)y), y1 = _mm_loadu_si128((const __m128i*)(y + 8));
-    const __m128i g0 = _mm_sub_epi16(y0, _mm_srai_epi16(_mm_add_epi16(u0, v0), 2));
-    const __m128i g1 = _mm_sub_epi16(y1, _mm_srai_epi16(_mm_add_epi16(u1, v1), 2));
+    const __m128i v0 = _mm_add_epi16(_mm_loadu_si128((const __m128i*)v), _mm_srai_epi16(u0, 2));
+    const __m128i v1 = _mm_add_epi16(_mm_loadu_si128((const __m128i*)(v + 8)), _mm_srai_epi16(u1, 2));
+    const __m128i g0 = _mm_sub_epi16(y0, _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(u0, v0), two), 2));
+    const __m128i g1 = _mm_sub_epi16(y1, _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(u1, v1), two), 2));
 
     // Keep the low byte of each 16-bit lane (mod 256), then pack 2 x 8 lanes into 16 bytes.
     const __m128i ff = _mm_set1_epi16(255);
@@ -380,10 +484,11 @@ static inline void irct16(const int16_t* u, const int16_t* v, const int16_t* y, 
 static void irct_row(const int16_t* u, const int16_t* v, const int16_t* y, int width, uint8_t* rgb) {
     if (width < 16) {
         for (int x = 0; x < width; ++x) {
-            const int g = y[x] - ((u[x] + v[x]) >> 2);
+            const int V = v[x] + (u[x] >> 2);
+            const int g = y[x] - ((u[x] + V + 2) >> 2);
             rgb[3 * x] = uint8_t(u[x] + g);
             rgb[3 * x + 1] = uint8_t(g);
-            rgb[3 * x + 2] = uint8_t(v[x] + g);
+            rgb[3 * x + 2] = uint8_t(V + g);
         }
         return;
     }
@@ -483,16 +588,33 @@ static Image read_ppm(const char* path) {
     return im;
 }
 
-// Run fn(0), fn(1), fn(2), on three threads if threads >= 3.
+// Run fn(0) .. fn(count - 1) on up to `threads` threads; each thread takes the next index.
+// The first exception thrown is passed on to the caller.
 template <class F>
-static void for_each_plane(int threads, F fn) {
-    if (threads >= 3) {
-        std::thread t[3];
-        for (int c = 0; c < 3; ++c) t[c] = std::thread(fn, c);
-        for (auto& th : t) th.join();
-    } else {
-        for (int c = 0; c < 3; ++c) fn(c);
+static void parallel_for(int count, int threads, F fn) {
+    threads = std::max(1, std::min(threads, count));
+    if (threads == 1) {
+        for (int i = 0; i < count; ++i) fn(i);
+        return;
     }
+    std::atomic<int> next{0};
+    std::exception_ptr error;
+    std::mutex error_lock;
+    auto worker = [&]() {
+        for (int i; (i = next.fetch_add(1)) < count;) {
+            try {
+                fn(i);
+            } catch (...) {
+                std::lock_guard<std::mutex> g(error_lock);
+                if (!error) error = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int t = 1; t < threads; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    if (error) std::rethrow_exception(error);
 }
 
 static void put_u32(std::vector<uint8_t>& o, uint32_t v) {
@@ -503,43 +625,59 @@ static void put_u32(std::vector<uint8_t>& o, uint32_t v) {
 // Compress
 // ============================================================================================
 
-std::vector<uint8_t> compress(const Image& im, int w, int threads) {
-    const int width = im.width, height = im.height;
-    if (width < 1 || height < 1 || width > 65535 || height > 65535)
-        throw std::runtime_error("image size must be 1..65535");
-    const size_t n = size_t(width) * height;
+// One band: rows y0 .. y0 + bh - 1 -> its chroma and luma streams.
+static void compress_band(const Image& im, int y0, int bh, std::vector<uint32_t>& chroma,
+                          std::vector<uint32_t>& luma) {
+    const int width = im.width;
+    const size_t n = size_t(width) * bh;
 
-    // 1. RCT + prediction for the whole image -> three planes of zigzag residuals.
-    //    Two rows of each plane are kept: the current one and the one above.
-    std::vector<uint16_t> zz[3];
-    for (auto& z : zz) z.resize(n);
-    std::vector<int16_t> rows[3][2];
+    // 1. RCT + prediction, row by row; the residuals of each row go straight to their places in
+    //    tile order: S = zU + zV and zU for the chroma plane, zY for the luma plane.
+    std::vector<uint16_t> S(n), zU(n), zY(n);
+    std::vector<int16_t> rows[3][2];  // per plane: the current row and the one above
     for (auto& plane : rows)
         for (auto& r : plane) r.assign(width, 0);
+    std::vector<uint16_t> zu(width), zv(width), zl(width);
 
-    for (int y = 0; y < height; ++y) {
+    for (int y = 0; y < bh; ++y) {
         int16_t* cur[3];
         const int16_t* up[3];
         for (int c = 0; c < 3; ++c) {
             cur[c] = rows[c][y & 1].data();
             up[c] = rows[c][(y + 1) & 1].data();
         }
-        rct_row(im.rgb.data() + size_t(y) * width * 3, width, cur[0], cur[1], cur[2]);
-        const size_t at = size_t(y) * width;
-        predict_row<true>(cur[0], up[0], y == 0, width, zz[0].data() + at);   // U, 9 bits
-        predict_row<true>(cur[1], up[1], y == 0, width, zz[1].data() + at);   // V, 9 bits
-        predict_row<false>(cur[2], up[2], y == 0, width, zz[2].data() + at);  // Y, 8 bits
+        rct_row(im.rgb.data() + size_t(y0 + y) * width * 3, width, cur[0], cur[1], cur[2]);
+        predict_row<true>(cur[0], up[0], y == 0, width, zu.data());   // U, 9 bits
+        predict_row<true>(cur[1], up[1], y == 0, width, zv.data());   // V, 9 bits
+        predict_row<false>(cur[2], up[2], y == 0, width, zl.data());  // Y, 8 bits
+        for_each_segment(y, width, bh, [&](int x0, int len, size_t pos) {
+            for (int i = 0; i < len; ++i) S[pos + i] = uint16_t(zu[x0 + i] + zv[x0 + i]);
+            std::memcpy(&zU[pos], &zu[x0], size_t(len) * 2);
+            std::memcpy(&zY[pos], &zl[x0], size_t(len) * 2);
+        });
     }
 
-    // 2. Entropy-code each plane.
-    std::vector<uint32_t> streams[3];
-    for_each_plane(threads, [&](int c) { streams[c] = encode_plane(zz[c], w); });
+    // 2. Entropy-code the two planes.
+    chroma = encode_plane(S.data(), n, zU.data());
+    luma = encode_plane(zY.data(), n, nullptr);
+}
 
-    // 3. Header + streams.
-    std::vector<uint8_t> out = {'L', 'R', 'N', '1',
+std::vector<uint8_t> compress(const Image& im, int threads) {
+    const int width = im.width, height = im.height;
+    if (width < 1 || height < 1 || width > 65535 || height > 65535)
+        throw std::runtime_error("image size must be 1..65535");
+    const int nb = (height + kBand - 1) / kBand;
+
+    std::vector<std::vector<uint32_t>> streams(2 * size_t(nb));  // band b: chroma 2b, luma 2b + 1
+    parallel_for(nb, threads, [&](int b) {
+        const int y0 = b * kBand;
+        compress_band(im, y0, std::min(kBand, height - y0), streams[2 * size_t(b)], streams[2 * size_t(b) + 1]);
+    });
+
+    // Header + index + streams.
+    std::vector<uint8_t> out = {'L', 'R', 'N', '2',
                                 uint8_t(width), uint8_t(width >> 8),
-                                uint8_t(height), uint8_t(height >> 8),
-                                uint8_t(w)};
+                                uint8_t(height), uint8_t(height >> 8)};
     for (auto& s : streams) put_u32(out, uint32_t(s.size()));
     for (auto& s : streams) {
         const size_t at = out.size();
@@ -553,61 +691,47 @@ std::vector<uint8_t> compress(const Image& im, int w, int threads) {
 // Decompress
 // ============================================================================================
 
-Image decompress(const std::vector<uint8_t>& d, int threads) {
-    constexpr size_t kHeaderSize = 21;
-    if (d.size() < kHeaderSize || std::memcmp(d.data(), "LRN1", 4) != 0)
-        throw std::runtime_error("not an LRN1 file");
+// One band: its chroma and luma streams -> rows y0 .. y0 + bh - 1 of im.rgb.
+static void decompress_band(const uint32_t* chroma, const uint32_t* luma, int y0, int bh, Image& im) {
+    const int width = im.width;
+    const size_t n = size_t(width) * bh;
 
-    Image im;
-    im.width = d[4] | d[5] << 8;
-    im.height = d[6] | d[7] << 8;
-    const int w = d[8];
-    if (w < 12 || w > 15) throw std::runtime_error("bad window size");
-    const int width = im.width, height = im.height;
-    const size_t n = size_t(width) * height;
+    // 1. Entropy-decode the two planes (tile order, room for the padded last window).
+    const size_t padded = n + kWindow;
+    std::vector<uint16_t> S(padded), zU(padded), zY(padded);
+    decode_plane<true>(chroma, n, S.data(), zU.data());
+    decode_plane<false>(luma, n, zY.data(), nullptr);
 
-    // 1. Split the streams. Each gets 8 spare zero words: the decoder renormalises ahead.
-    size_t len[3], at = kHeaderSize;
-    for (int c = 0; c < 3; ++c) {
-        const uint8_t* p = d.data() + 9 + 4 * c;
-        len[c] = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
-    }
-    std::vector<uint32_t> streams[3];
-    std::vector<uint16_t> zz[3];
-    for (int c = 0; c < 3; ++c) {
-        if (len[c] > (d.size() - at) / 4) throw std::runtime_error("truncated file");
-        streams[c].assign(len[c] + 8, 0);
-        std::memcpy(streams[c].data(), d.data() + at, len[c] * 4);
-        at += len[c] * 4;
-        zz[c].resize(n + (size_t(1) << w));  // room for the padded last window
-    }
-
-    // 2. Entropy-decode each plane.
-    for_each_plane(threads, [&](int c) { decode_plane(streams[c].data(), n, w, zz[c].data()); });
-
-    // 3. Undo the prediction and the RCT, row by row. Along a row every pixel needs its left
+    // 2. Undo the prediction and the RCT, row by row. Along a row every pixel needs its left
     //    neighbour, so each plane is a serial chain; the three planes run in the same loop to
     //    keep three independent chains in flight.
-    im.rgb.resize(n * 3 + 48);  // spare bytes, trimmed below
     std::vector<int16_t> rows[3][2];
     for (auto& plane : rows)
         for (auto& r : plane) r.assign(width + 16, 0);
+    std::vector<uint16_t> zu(width), zv(width), zl(width);
 
     auto unzigzag = [](uint16_t q) { return int(q >> 1) ^ -int(q & 1); };
     auto wrap9 = [](int v) { return int16_t(((v + 256) & 511) - 256); };  // to -256..255
     auto wrap8 = [](int v) { return v & 255; };                          // to 0..255
 
-    for (int y = 0; y < height; ++y) {
+    for (int y = 0; y < bh; ++y) {
+        // This row's residuals, gathered from tile order.
+        for_each_segment(y, width, bh, [&](int x0, int len, size_t pos) {
+            for (int i = 0; i < len; ++i) {
+                zu[x0 + i] = zU[pos + i];
+                zv[x0 + i] = uint16_t(S[pos + i] - zU[pos + i]);
+            }
+            std::memcpy(&zl[x0], &zY[pos], size_t(len) * 2);
+        });
+
         int16_t* u = rows[0][y & 1].data();
         int16_t* v = rows[1][y & 1].data();
         int16_t* l = rows[2][y & 1].data();  // luma (Y)
         const int16_t* u_up = rows[0][(y + 1) & 1].data();
         const int16_t* v_up = rows[1][(y + 1) & 1].data();
         const int16_t* l_up = rows[2][(y + 1) & 1].data();
-        const size_t row = size_t(y) * width;
-        const uint16_t *zu = zz[0].data() + row, *zv = zz[1].data() + row, *zl = zz[2].data() + row;
 
-        // Column 0: predicted from the pixel above (0 on row 0).
+        // Column 0: predicted from the pixel above (0 on the band's first row).
         int a0, a1, a2;  // the left neighbours of the next pixel
         if (y == 0) {
             a0 = wrap9(unzigzag(zu[0]));
@@ -622,7 +746,7 @@ Image decompress(const std::vector<uint8_t>& d, int threads) {
         v[0] = int16_t(a1);
         l[0] = int16_t(a2);
 
-        if (y == 0) {  // row 0: predicted from the left
+        if (y == 0) {  // the band's first row: predicted from the left
             for (int x = 1; x < width; ++x) {
                 a0 = wrap9(a0 + unzigzag(zu[x]));
                 a1 = wrap9(a1 + unzigzag(zv[x]));
@@ -641,9 +765,43 @@ Image decompress(const std::vector<uint8_t>& d, int threads) {
                 l[x] = int16_t(a2);
             }
         }
-        irct_row(u, v, l, width, im.rgb.data() + row * 3);
+        irct_row(u, v, l, width, im.rgb.data() + size_t(y0 + y) * width * 3);
     }
-    im.rgb.resize(n * 3);
+}
+
+Image decompress(const std::vector<uint8_t>& d, int threads) {
+    constexpr size_t kFixedHeader = 8;
+    if (d.size() < kFixedHeader || std::memcmp(d.data(), "LRN2", 4) != 0)
+        throw std::runtime_error("not an LRN2 file");
+
+    Image im;
+    im.width = d[4] | d[5] << 8;
+    im.height = d[6] | d[7] << 8;
+    const int width = im.width, height = im.height;
+    if (width < 1 || height < 1) throw std::runtime_error("bad image size");
+    const int nb = (height + kBand - 1) / kBand;
+    const size_t ns = 2 * size_t(nb);  // streams
+    if (d.size() < kFixedHeader + 4 * ns) throw std::runtime_error("truncated file");
+
+    // Index -> one copy of every stream, each followed by 8 spare zero words (the decoder
+    // renormalises ahead).
+    std::vector<std::vector<uint32_t>> streams(ns);
+    size_t at = kFixedHeader + 4 * ns;
+    for (size_t i = 0; i < ns; ++i) {
+        const uint8_t* p = d.data() + kFixedHeader + 4 * i;
+        const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
+        if (len > (d.size() - at) / 4) throw std::runtime_error("truncated file");
+        streams[i].assign(len + 8, 0);
+        std::memcpy(streams[i].data(), d.data() + at, len * 4);
+        at += len * 4;
+    }
+
+    im.rgb.resize(size_t(width) * height * 3);
+    parallel_for(nb, threads, [&](int b) {
+        const int y0 = b * kBand;
+        decompress_band(streams[2 * size_t(b)].data(), streams[2 * size_t(b) + 1].data(), y0,
+                        std::min(kBand, height - y0), im);
+    });
     return im;
 }
 
@@ -673,7 +831,7 @@ static void write_file(const char* path, const std::string& header, const std::v
 }
 
 // Compress and decompress every file (best of 3 runs), verify the round trip, print bpp and MB/s.
-static int bench(const std::vector<const char*>& files, int w, int threads) {
+static int bench(const std::vector<const char*>& files, int threads) {
     using clock = std::chrono::steady_clock;
     double total_enc = 0, total_dec = 0;
     size_t total_px = 0, total_bytes = 0;
@@ -685,7 +843,7 @@ static int bench(const std::vector<const char*>& files, int w, int threads) {
         palic::Image back;
         for (int k = 0; k < 3; ++k) {
             const auto t0 = clock::now();
-            packed = palic::compress(im, w, threads);
+            packed = palic::compress(im, threads);
             const auto t1 = clock::now();
             back = palic::decompress(packed, threads);
             const auto t2 = clock::now();
@@ -703,8 +861,8 @@ static int bench(const std::vector<const char*>& files, int w, int threads) {
                     im.height, packed.size(), 8.0 * packed.size() / px, 3e-6 * px / best_enc,
                     3e-6 * px / best_dec, ok ? "ok" : "FAIL");
     }
-    std::printf("TOTAL %zu files  %.4f bpp  enc %.1f  dec %.1f MB/s (RGB)  w=%d t=%d  %s\n", files.size(),
-                8.0 * total_bytes / total_px, 3e-6 * total_px / total_enc, 3e-6 * total_px / total_dec, w,
+    std::printf("TOTAL %zu files  %.4f bpp  enc %.1f  dec %.1f MB/s (RGB)  t=%d  %s\n", files.size(),
+                8.0 * total_bytes / total_px, 3e-6 * total_px / total_enc, 3e-6 * total_px / total_dec,
                 threads, all_ok ? "all ok" : "FAIL");
     return all_ok ? 0 : 3;
 }
@@ -712,28 +870,26 @@ static int bench(const std::vector<const char*>& files, int w, int threads) {
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "usage: palic c in.ppm out.lrn [-w 12..15] [-t 1|3]\n"
-                     "       palic d in.lrn out.ppm [-t 1|3]\n"
-                     "       palic bench [-w 12..15] [-t 1|3] a.ppm b.ppm ...\n");
+                     "usage: palic c in.ppm out.lrn [-t N]\n"
+                     "       palic d in.lrn out.ppm [-t N]\n"
+                     "       palic bench [-t N] a.ppm b.ppm ...\n"
+                     "       -t N: N threads over bands of 512 rows (default 1)\n");
         return 1;
     }
     const std::string mode = argv[1];
-    int w = 12, threads = 1;
+    int threads = 1;
     std::vector<const char*> files;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "-w" && i + 1 < argc)
-            w = std::atoi(argv[++i]);
-        else if (a == "-t" && i + 1 < argc)
+        if (a == "-t" && i + 1 < argc)
             threads = std::atoi(argv[++i]);
         else
             files.push_back(argv[i]);
     }
-    w = std::clamp(w, 12, 15);
 
     try {
         if (mode == "c" && files.size() == 2) {
-            write_file(files[1], "", palic::compress(palic::read_ppm(files[0]), w, threads));
+            write_file(files[1], "", palic::compress(palic::read_ppm(files[0]), threads));
             return 0;
         }
         if (mode == "d" && files.size() == 2) {
@@ -742,7 +898,7 @@ int main(int argc, char** argv) {
                        im.rgb);
             return 0;
         }
-        if (mode == "bench" && !files.empty()) return bench(files, w, threads);
+        if (mode == "bench" && !files.empty()) return bench(files, threads);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 2;

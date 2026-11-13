@@ -4,43 +4,48 @@
 
 **HALIC**, a fast closed-source lossless image codec, was our benchmark and the target to beat. PALIC is our own independent codec: it contains no HALIC code, tables or data, and it does not read or write the HALIC format.
 
-On screenshots PALIC already matches HALIC. PALIC is also the starting point of a line of codecs that now beats it (see [What's next](#whats-next-palic-3)).
+On screenshots PALIC beats HALIC by 10%; on photos it is 2% behind. PALIC is also the starting point of a line of codecs that beats HALIC on both (see [What's next](#whats-next-palic-3)).
 
 ## How it works
 
 ```
-RGB ──► RCT (U = R−G, V = B−G, Y = G + ((U+V) >> 2)) ──► MED (LOCO-I) prediction ──► zigzag
-     ──► symbol = bit width of the residual (0..9)  +  (width−1) raw mantissa bits
-     ──► semi-static histogram per window of 2^w symbols ──► 4-way interleaved rANS64
+RGB ──► RCT (U = R−G, V = B−G, Y = G + ((U+V+2) >> 2), V −= U >> 2) ──► MED (LOCO-I) prediction ──► zigzag
+    ──► chroma S = zU + zV  (+ zU inside 0..S, truncated binary)     luma zY
+    ──► symbol = bit width (0..10)  +  (width−1) raw mantissa bits
+    ──► tile order 64×64 ──► one exact histogram per tile ──► 4-way interleaved rANS64
 ```
 
-- **Prediction:** MED (the LOCO-I / JPEG-LS median edge detector) on three planes after a reversible colour transform.
-- **Modelling:** only the bit width of each residual is entropy-coded; the mantissa bits are raw. A new histogram every window lets the statistics follow the image: zeros and rare large jumps on screenshots, smooth noise on photos.
+- **Colour:** a reversible colour transform; the same one as in palic-3.
+- **Prediction:** MED (the LOCO-I / JPEG-LS median edge detector) on U, V and Y, across the whole image.
+- **Joint chroma:** U and V are coded as one plane of sums S = zU + zV, and zU follows as a few raw bits (a truncated binary code over 0..S). Where colour is flat, both residuals are zero at once, and one histogram sees that.
+- **Modelling:** only the bit width of each value is entropy-coded; the mantissa bits are raw. The residuals are visited in tiles of 64×64 pixels, and every tile gets its own histogram: its exact symbol counts. 64 × 64 = 4096 = 2^12, so the counts already sum to the rANS precision and nothing is normalised. The tiles change only the order of the values: prediction runs across tile borders, so tiles have no seams.
 - **Entropy coding:**
   - 4-way interleaved rANS with 64-bit state and 32-bit renormalisation;
   - raw bits go into the rANS state;
-  - the decoder needs no division; symbol search is two SSE compares and a popcount.
+  - the encoder needs no division; the decoder finds a symbol with two SSE compares and a popcount.
+- **Bands:** every 512 rows (8 rows of tiles) start an independent band with its own streams, indexed in the header, so bands are compressed and decompressed in parallel (`-t N`). The seam costs 0.01–0.07%.
 - **SIMD:** RCT and the inverse RCT run on SSSE3/AVX2 blocks of 16 pixels.
 
 ## Results
 
-Real files, single thread, clang `-O3 -march=native`, 2026-11.
+Real files, clang `-O3 -march=native`, one machine, 2026-11.
 
 | set | PALIC | HALIC 0.7.2 | palic-3 preview |
 |---|---|---|---|
-| 12 screenshots ([`halic-wins-screen-p6`](https://github.com/vovach777/clic-palic2/tree/main/halic-wins-screen-p6), CC0) | **1.543 bpp** | 1.554 bpp | **1.291 bpp** |
-| 25 photos (CLIC 2020 professional train, first 25 colour) | 9.920 bpp | 9.301 bpp | **9.212 bpp** |
+| 12 screenshots ([`halic-wins-screen-p6`](https://github.com/vovach777/clic-palic2/tree/main/halic-wins-screen-p6), CC0) | **1.403 bpp** | 1.554 bpp | **1.291 bpp** |
+| 25 photos (CLIC 2020 professional train, first 25 colour) | 9.506 bpp | 9.301 bpp | **9.212 bpp** |
 
-Speed in MB/s:
+Speed in MB/s (RGB bytes; PALIC with 1 and 2 threads, palic-3 single thread):
 
 | codec | screenshots, enc / dec | photos, enc / dec |
 |---|---|---|
-| PALIC | 165 / 145 | 76 / 85 |
-| palic-3 preview | 1200 / 658 | 671 / 319 |
+| PALIC, `-t 1` | 267 / 282 | 179 / 191 |
+| PALIC, `-t 2` | 545 / 536 | 299 / 311 |
+| palic-3 preview | 1191 / 656 | 666 / 323 |
 
 **What the numbers say:**
-- The 12 screenshots are the images on which HALIC beat our earlier static-table codecs. PALIC's adaptive windows match HALIC on them.
-- On photos PALIC is about 7% behind HALIC. This version has no context modelling.
+- The 12 screenshots are the images on which HALIC beat our earlier static-table codecs. PALIC's per-tile histograms and joint chroma beat HALIC on them by 10%.
+- On photos PALIC is 2% behind HALIC. This version has no context modelling.
 
 ## Build
 
@@ -51,9 +56,9 @@ cmake -S . -B build && cmake --build build --config Release   # -DLLR_ARCH=nativ
 ## Usage
 
 ```
-palic c in.ppm out.lrn [-w 12..15] [-t 1|3]   # -w: window = 2^w symbols; -t 3: one thread per plane
-palic d in.lrn out.ppm [-t 1|3]
-palic bench [-w N] [-t T] a.ppm b.ppm ...     # compress + decompress + verify, prints bpp and MB/s
+palic c in.ppm out.lrn [-t N]           # -t N: N threads over bands of 512 rows (default 1)
+palic d in.lrn out.ppm [-t N]
+palic bench [-t N] a.ppm b.ppm ...      # compress + decompress + verify, prints bpp and MB/s
 ```
 
 `p-conv` is a small tool for the SIMD PPM ↔ planar RCT conversion. `src/avx2.h` is the [SIMDe](https://github.com/simd-everywhere/simde) amalgamation (MIT).
@@ -62,7 +67,7 @@ palic bench [-w N] [-t T] a.ppm b.ppm ...     # compress + decompress + verify, 
 
 PALIC is the first step of a line that is developed in [vovach777/plt2](https://github.com/vovach777/plt2) (branch `ctx5`):
 
-1. **PALIC** (this repo): MED + bit-width symbols + windowed histograms + rANS.
+1. **PALIC** (this repo): MED + bit-width symbols + per-tile histograms + rANS.
 2. **PALIC-2 (PLN2):** contexts and static tables trained on a photo corpus, coded with FSE (tANS). This is good compression, but FSE sets the limit: one table per context, table set-up cost, and a serial decode per symbol.
 3. **Beyond FSE — Huffman (PLR):**
    - static canonical Huffman over 4-symbol "letters" (≤ 11-bit codes, one table lookup per 4 symbols);
