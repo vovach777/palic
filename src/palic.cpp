@@ -692,6 +692,76 @@ std::vector<uint8_t> compress(const Image& im, int threads) {
 // ============================================================================================
 
 // One band: its chroma and luma streams -> rows y0 .. y0 + bh - 1 of im.rgb.
+// ============================================================================================
+// Decoder MED as a wave (from plt2 palic-2, PLN/PLR): the band is reconstructed in groups of 16 rows;
+// lane k of a 16-wide vector is row y0 + k, and at step t lane k is at x = t - k (skew of 1 pixel per row:
+// MED needs a, b, c only, all known one or two steps back). Residuals are skewed in and values out by
+// 16 x 16 transposes. Same results as the row loop: band row 0 is predicted from the left (0 at x = 0),
+// column 0 from above. NINE: U, V (int16, wrap to -256..255); else Y (& 255).
+// ============================================================================================
+#if defined(__clang__)
+#define PALIC_WAVE 1
+typedef int16_t v16s __attribute__((ext_vector_type(16)));
+#define VSPL(T, x) ((T)(x))
+#elif defined(__GNUC__) && __GNUC__ >= 12
+#define PALIC_WAVE 1
+typedef int16_t v16s __attribute__((vector_size(32)));
+static inline v16s vspl_(int16_t e) { return v16s{e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e}; }
+#define VSPL(T, x) (vspl_(int16_t(x)))
+#endif
+#if defined(PALIC_WAVE)
+#define SV __builtin_shufflevector
+static inline void tr16s(v16s* m) {
+    for (int i = 0; i < 16; i++) if (!(i & 8)) { v16s a = m[i], b = m[i + 8];
+        m[i] = SV(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23); m[i + 8] = SV(a, b, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31); }
+    for (int i = 0; i < 16; i++) if (!(i & 4)) { v16s a = m[i], b = m[i + 4];
+        m[i] = SV(a, b, 0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27); m[i + 4] = SV(a, b, 4, 5, 6, 7, 20, 21, 22, 23, 12, 13, 14, 15, 28, 29, 30, 31); }
+    for (int i = 0; i < 16; i++) if (!(i & 2)) { v16s a = m[i], b = m[i + 2];
+        m[i] = SV(a, b, 0, 1, 16, 17, 4, 5, 20, 21, 8, 9, 24, 25, 12, 13, 28, 29); m[i + 2] = SV(a, b, 2, 3, 18, 19, 6, 7, 22, 23, 10, 11, 26, 27, 14, 15, 30, 31); }
+    for (int i = 0; i < 16; i += 2) { v16s a = m[i], b = m[i + 1];
+        m[i] = SV(a, b, 0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30); m[i + 1] = SV(a, b, 1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31); }
+}
+// img: tw x th, stride tw; z: residuals (zigzag) in raster order
+template <bool NINE>
+static void recon_wave(int16_t* img, int tw, int th, const uint16_t* z) {
+    static thread_local std::vector<int16_t> Eb, Ob, Tb; const int RS = tw + 64;   // padded rows [-32, tw + 32)
+    Eb.assign(size_t(RS) * 16, 0); Ob.resize(size_t(RS) * 16); Tb.assign(size_t(tw) + 2, 0);
+    const v16s K = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, lane0 = K == 0;
+    for (int y0 = 0; y0 < th; y0 += 16) {
+        const int R = std::min(16, th - y0), steps = tw + R - 1;
+        for (int k = 0; k < R; ++k) { const uint16_t* zr = z + size_t(y0 + k) * tw; int16_t* e = Eb.data() + size_t(k) * RS + 32;
+            for (int x = 0; x < tw; ++x) e[x] = int16_t(int(zr[x] >> 1) ^ -int(zr[x] & 1)); }
+        for (int k = R; k < 16; ++k) std::fill(Eb.data() + size_t(k) * RS, Eb.data() + size_t(k + 1) * RS, int16_t(0));
+        int16_t* Tp = Tb.data() + 1;                                              // Tp[-1] = 0, Tp[tw] = 0
+        if (y0) std::memcpy(Tp, img + size_t(y0 - 1) * tw, size_t(tw) * 2);
+        const bool first = y0 == 0;
+        v16s P1 = {}, P2 = {};
+        for (int t0 = 0; t0 < steps; t0 += 16) {
+            v16s m[16];
+            for (int k = 0; k < 16; ++k) std::memcpy(&m[k], Eb.data() + size_t(k) * RS + 32 + t0 - k, 32);
+            tr16s(m);                                                             // m[j] = residuals of step t0 + j
+            for (int j = 0; j < 16; ++j) {
+                const int t = t0 + j, tb = std::min(t, tw), tc = std::min(t - 1, tw);
+                v16s a = P1;
+                v16s b = SV(P1, VSPL(v16s, Tp[tb]), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+                v16s c = SV(P2, VSPL(v16s, Tp[tc]), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+                if (first) { b = lane0 ? a : b; c = lane0 ? a : c; }               // band row 0: pred = left
+                const v16s x0 = K == (int16_t)t; a = x0 ? b : a; c = x0 ? b : c;  // x = 0: pred = up
+                const v16s mn = a < b ? a : b, mx = a < b ? b : a; v16s p = a + b - c; p = p < mn ? mn : p; p = p > mx ? mx : p;
+                v16s v = p + m[j];
+                if (NINE) v = ((v + (int16_t)256) & (int16_t)511) - (int16_t)256;
+                else v = v & (int16_t)255;
+                P2 = P1; P1 = v; m[j] = v;
+            }
+            tr16s(m);                                                             // m[k] = row k at x = t0 - k ..
+            for (int k = 0; k < 16; ++k) std::memcpy(Ob.data() + size_t(k) * RS + 32 + t0 - k, &m[k], 32);
+        }
+        for (int k = 0; k < R; ++k) std::memcpy(img + size_t(y0 + k) * tw, Ob.data() + size_t(k) * RS + 32, size_t(tw) * 2);
+    }
+}
+#undef SV
+#endif
+
 static void decompress_band(const uint32_t* chroma, const uint32_t* luma, int y0, int bh, Image& im) {
     const int width = im.width;
     const size_t n = size_t(width) * bh;
@@ -702,6 +772,25 @@ static void decompress_band(const uint32_t* chroma, const uint32_t* luma, int y0
     decode_plane<true>(chroma, n, S.data(), zU.data());
     decode_plane<false>(luma, n, zY.data(), nullptr);
 
+#if defined(PALIC_WAVE)
+    // 2. Residuals from tile order to raster order, then MED as a wave per plane, then the inverse RCT by rows.
+    std::vector<uint16_t> ru(n), rv(n), rl(n);
+    for (int y = 0; y < bh; ++y)
+        for_each_segment(y, width, bh, [&](int x0, int len, size_t pos) {
+            const size_t o = size_t(y) * width + x0;
+            for (int i = 0; i < len; ++i) { ru[o + i] = zU[pos + i]; rv[o + i] = uint16_t(S[pos + i] - zU[pos + i]); }
+            std::memcpy(&rl[o], &zY[pos], size_t(len) * 2);
+        });
+    std::vector<int16_t> pu(n), pv(n), pl(n);
+    recon_wave<true>(pu.data(), width, bh, ru.data());
+    recon_wave<true>(pv.data(), width, bh, rv.data());
+    recon_wave<false>(pl.data(), width, bh, rl.data());
+    for (int y = 0; y < bh; ++y) {
+        const size_t o = size_t(y) * width;
+        irct_row(pu.data() + o, pv.data() + o, pl.data() + o, width, im.rgb.data() + size_t(y0 + y) * width * 3);
+    }
+}
+#else
     // 2. Undo the prediction and the RCT, row by row. Along a row every pixel needs its left
     //    neighbour, so each plane is a serial chain; the three planes run in the same loop to
     //    keep three independent chains in flight.
@@ -768,6 +857,7 @@ static void decompress_band(const uint32_t* chroma, const uint32_t* luma, int y0
         irct_row(u, v, l, width, im.rgb.data() + size_t(y0 + y) * width * 3);
     }
 }
+#endif
 
 Image decompress(const std::vector<uint8_t>& d, int threads) {
     constexpr size_t kFixedHeader = 8;
