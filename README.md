@@ -53,6 +53,13 @@ Speed in MB/s (RGB bytes; PALIC with 1 and 2 threads, palic-3 single thread):
 cmake -S . -B build && cmake --build build --config Release   # -DLLR_ARCH=native|x86-64-v3|... (cl.exe: AVX|AVX2)
 ```
 
+Test of the decoder on corrupt input (it must report an error, never read outside its buffers):
+
+```bash
+ctest --test-dir build    # or, with the sanitizers:
+g++ -std=c++17 -O1 -g -march=native -fsanitize=address,undefined -fno-sanitize-recover=all -pthread tests/corrupt_test.cpp -o corrupt_test && ./corrupt_test 100000
+```
+
 ## Usage
 
 ```

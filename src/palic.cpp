@@ -226,7 +226,13 @@ static void dec_histogram(Histogram& h, uint64_t& x, const uint32_t*& in) {
     for (int i = 0; i < kNumSymbols - 1; ++i) {
         h.start[i] = cum;
         uint32_t f = 0;
-        if (left && !dec_bits(x, 1, in)) f = dec_bits(x, int(bit_width(left)), in);
+        if (left && !dec_bits(x, 1, in)) {
+            f = dec_bits(x, int(bit_width(left)), in);
+            // bit_width(left) bits can hold more than left. The encoder never sends that; in a
+            // corrupt stream it would wrap left through zero (and the next bit_width(left) would
+            // be 32, a shift past the width of uint32_t in dec_bits).
+            if (f > left) throw std::runtime_error("corrupt stream: bad histogram");
+        }
         h.freq[i] = f;
         cum += f;
         left -= f;
@@ -348,12 +354,19 @@ static std::vector<uint32_t> encode_plane(const uint16_t* zz, size_t n, const ui
     return std::vector<uint32_t>(out, end);
 }
 
+// The most words the decoder can read inside one window: one per renormalisation, that is two per
+// histogram entry, then up to three per value (symbol, mantissa bits, zU bits).
+constexpr size_t kMaxWindowWords = 2 * (kNumSymbols - 1) + 3 * size_t(kWindow);
+
 // zz (and split) must have room for n rounded up to a whole window: the last window decodes into
-// the padding. The stream must be followed by a few spare words: renormalisation may read past
-// its end.
+// the padding. The stream is in .. end; it must be followed by kMaxWindowWords spare words.
+// A valid stream is read up to end exactly. A corrupt one can make renormalisation read on past
+// end; the reads stay in the spare words for the rest of the window, and the check after the
+// window stops the decoder there. So the inner loop needs no bounds check.
 template <bool SPLIT>
-static void decode_plane(const uint32_t* in, size_t n, uint16_t* zz, uint16_t* split) {
+static void decode_plane(const uint32_t* in, const uint32_t* end, size_t n, uint16_t* zz, uint16_t* split) {
     const size_t num_windows = (n + kWindow - 1) / kWindow;
+    if (end - in < 8) throw std::runtime_error("corrupt stream: truncated");
 
     uint64_t st[4];
     for (auto& x : st) {
@@ -375,6 +388,7 @@ static void decode_plane(const uint32_t* in, size_t n, uint16_t* zz, uint16_t* s
             dec_value<SPLIT>(C, h, bound_lo, bound_hi, in, z + i + 2, sp + i + 2);
             dec_value<SPLIT>(D, h, bound_lo, bound_hi, in, z + i + 3, sp + i + 3);
         }
+        if (in > end) throw std::runtime_error("corrupt stream: read past its end");
     }
 }
 
@@ -762,15 +776,23 @@ static void recon_wave(int16_t* img, int tw, int th, const uint16_t* z) {
 #undef SV
 #endif
 
-static void decompress_band(const uint32_t* chroma, const uint32_t* luma, int y0, int bh, Image& im) {
+// A stream as decompress keeps it: its words, then kMaxWindowWords spare zero words.
+struct Stream {
+    std::vector<uint32_t> words;
+    size_t len = 0;  // words of the stream itself
+    const uint32_t* begin() const { return words.data(); }
+    const uint32_t* end() const { return words.data() + len; }
+};
+
+static void decompress_band(const Stream& chroma, const Stream& luma, int y0, int bh, Image& im) {
     const int width = im.width;
     const size_t n = size_t(width) * bh;
 
     // 1. Entropy-decode the two planes (tile order, room for the padded last window).
     const size_t padded = n + kWindow;
     std::vector<uint16_t> S(padded), zU(padded), zY(padded);
-    decode_plane<true>(chroma, n, S.data(), zU.data());
-    decode_plane<false>(luma, n, zY.data(), nullptr);
+    decode_plane<true>(chroma.begin(), chroma.end(), n, S.data(), zU.data());
+    decode_plane<false>(luma.begin(), luma.end(), n, zY.data(), nullptr);
 
 #if defined(PALIC_WAVE)
     // 2. Residuals from tile order to raster order, then MED as a wave per plane, then the inverse RCT by rows.
@@ -873,23 +895,24 @@ Image decompress(const std::vector<uint8_t>& d, int threads) {
     const size_t ns = 2 * size_t(nb);  // streams
     if (d.size() < kFixedHeader + 4 * ns) throw std::runtime_error("truncated file");
 
-    // Index -> one copy of every stream, each followed by 8 spare zero words (the decoder
-    // renormalises ahead).
-    std::vector<std::vector<uint32_t>> streams(ns);
+    // Index -> one copy of every stream, each followed by the spare zero words that let a
+    // corrupt stream be caught at the end of a window (see decode_plane).
+    std::vector<Stream> streams(ns);
     size_t at = kFixedHeader + 4 * ns;
     for (size_t i = 0; i < ns; ++i) {
         const uint8_t* p = d.data() + kFixedHeader + 4 * i;
         const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
         if (len > (d.size() - at) / 4) throw std::runtime_error("truncated file");
-        streams[i].assign(len + 8, 0);
-        std::memcpy(streams[i].data(), d.data() + at, len * 4);
+        streams[i].words.assign(len + kMaxWindowWords, 0);
+        streams[i].len = len;
+        std::memcpy(streams[i].words.data(), d.data() + at, len * 4);
         at += len * 4;
     }
 
     im.rgb.resize(size_t(width) * height * 3);
     parallel_for(nb, threads, [&](int b) {
         const int y0 = b * kBand;
-        decompress_band(streams[2 * size_t(b)].data(), streams[2 * size_t(b) + 1].data(), y0,
+        decompress_band(streams[2 * size_t(b)], streams[2 * size_t(b) + 1], y0,
                         std::min(kBand, height - y0), im);
     });
     return im;
