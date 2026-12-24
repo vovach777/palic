@@ -903,6 +903,7 @@ Image decompress(const std::vector<uint8_t>& d, int threads) {
         const uint8_t* p = d.data() + kFixedHeader + 4 * i;
         const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
         if (len > (d.size() - at) / 4) throw std::runtime_error("truncated file");
+        if (len < 8) throw std::runtime_error("corrupt stream: truncated");  // four states, before any allocation
         streams[i].words.assign(len + kMaxWindowWords, 0);
         streams[i].len = len;
         std::memcpy(streams[i].words.data(), d.data() + at, len * 4);

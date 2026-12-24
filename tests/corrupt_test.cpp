@@ -189,6 +189,18 @@ int main(int argc, char** argv) {
         if (packed.size() <= 20000) fixed_cases(packed, name);
         seeds.push_back(packed);
     }
+    {   // A header that claims a huge image over empty streams must fail before the image is allocated.
+        std::vector<uint8_t> d = {'L', 'R', 'N', '2', 0xff, 0xff, 0xff, 0xff};
+        d.resize(8 + 4 * 2 * 128);
+        bool rejected = false;
+        try {
+            palic::decompress(d, 1);
+        } catch (const std::bad_alloc&) {
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "huge header over empty streams: rejected without allocating");
+    }
     random_cases(seeds, iterations);
     std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
     return failures ? 1 : 0;
