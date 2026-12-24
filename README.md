@@ -23,7 +23,7 @@ RGB ──► RCT (U = R−G, V = B−G, Y = G + ((U+V+2) >> 2), V −= U >> 2) 
   - 4-way interleaved rANS with 64-bit state and 32-bit renormalisation;
   - raw bits go into the rANS state;
   - the encoder needs no division; the decoder finds a symbol with two SSE compares and a popcount.
-- **Bands:** every 512 rows (8 rows of tiles) start an independent band with its own streams, indexed in the header, so bands are compressed and decompressed in parallel (`-t N`). The seam costs 0.01–0.07%.
+- **Bands:** the image is cut into bands of about 2 MiB of RGB (whole 64-row tile rows, so 320 rows at width 2048), each with its own streams, indexed in the header, so bands are compressed and decompressed in parallel (`-t N`). The band height is stored in the file (`LRN3`); files with the older fixed 512-row bands (`LRN2`) still decode. The speed table below was measured with 512-row bands.
 - **SIMD:** RCT and the inverse RCT run on SSSE3/AVX2 blocks of 16 pixels.
 
 ## Results
@@ -63,7 +63,7 @@ g++ -std=c++17 -O1 -g -march=native -fsanitize=address,undefined -fno-sanitize-r
 ## Usage
 
 ```
-palic c in.ppm out.lrn [-t N]           # -t N: N threads over bands of 512 rows (default 1)
+palic c in.ppm out.lrn [-t N]           # -t N: N threads over bands (default 1)
 palic d in.lrn out.ppm [-t N]
 palic bench [-t N] a.ppm b.ppm ...      # compress + decompress + verify, prints bpp and MB/s
 ```

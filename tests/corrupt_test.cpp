@@ -84,7 +84,8 @@ void set_u32(std::vector<uint8_t>& d, size_t at, uint32_t v) {
 // Offset of the first stream (band 0, chroma).
 size_t first_stream(const std::vector<uint8_t>& d) {
     const int h = d[6] | d[7] << 8;
-    return 8 + 8 * size_t((h + palic::kBand - 1) / palic::kBand);
+    const int band = d[8] | d[9] << 8;
+    return 10 + 8 * size_t((h + band - 1) / band);
 }
 
 void fixed_cases(const std::vector<uint8_t>& good, const char* name) {
@@ -107,18 +108,18 @@ void fixed_cases(const std::vector<uint8_t>& good, const char* name) {
     }
     {  // zero-length first stream
         auto d = good;
-        const uint32_t len = get_u32(d, 8);
+        const uint32_t len = get_u32(d, 10);
         d.erase(d.begin() + long(at), d.begin() + long(at + 4 * size_t(len)));
-        set_u32(d, 8, 0);
+        set_u32(d, 10, 0);
         std::snprintf(what, sizeof what, "%s: empty stream must be an error", name);
         check(try_decode(d) == 1, what);
     }
     // Every cut of the first stream: drop its last k words (the index says the stream is shorter).
-    const uint32_t len = get_u32(good, 8);
+    const uint32_t len = get_u32(good, 10);
     for (uint32_t k = 1; k <= len; ++k) {
         auto d = good;
         d.erase(d.begin() + long(at + 4 * size_t(len - k)), d.begin() + long(at + 4 * size_t(len)));
-        set_u32(d, 8, len - k);
+        set_u32(d, 10, len - k);
         std::snprintf(what, sizeof what, "%s: stream cut by %u words must be an error", name, k);
         check(try_decode(d) == 1, what);
     }
@@ -137,7 +138,7 @@ void random_cases(const std::vector<std::vector<uint8_t>>& seeds, long iteration
         auto d = seeds[r.below(uint32_t(seeds.size()))];
         const int edits = 1 + int(r.below(4));
         for (int e = 0; e < edits; ++e) {
-            const uint32_t pos = 8 + r.below(uint32_t(d.size() - 8));  // keep the magic and the size
+            const uint32_t pos = 8 + r.below(uint32_t(d.size() - 8));  // keep the magic and the size; hit band height too
             switch (r.below(6)) {
                 case 0: d[pos] ^= uint8_t(1u << r.below(8)); break;
                 case 1: d[pos] = uint8_t(r.next()); break;
@@ -153,13 +154,15 @@ void random_cases(const std::vector<std::vector<uint8_t>>& seeds, long iteration
                 }
                 case 4: d.resize(pos); break;
                 case 5: {  // change one index entry (stream cut or grown)
-                    const size_t ns = (first_stream(d) - 8) / 4;
-                    const size_t at = 8 + 4 * r.below(uint32_t(ns));
+                    const int band = d.size() >= 10 ? d[8] | d[9] << 8 : 0;
+                    if (band < 64 || band % 64) break;
+                    const size_t ns = (first_stream(d) - 10) / 4;
+                    const size_t at = 10 + 4 * r.below(uint32_t(ns));
                     if (at + 4 <= d.size()) set_u32(d, at, get_u32(d, at) + uint32_t(int(r.below(17)) - 8));
                     break;
                 }
             }
-            if (d.size() < 9) break;
+            if (d.size() < 11) break;
         }
         const int res = try_decode(d);
         if (res == 2) check(false, "random corruption: unexpected exception type");
@@ -218,6 +221,29 @@ int main(int argc, char** argv) {
                 } catch (const std::runtime_error&) {
                 }
             }
+    }
+    {   // Band height follows the width: about 2 MiB of RGB, whole tile rows, at least one.
+        check(palic::band_rows(1) == palic::kMaxBandRows, "band rows: width 1 fits the 16-bit field");
+        check(palic::band_rows(2048) == 320 && palic::band_rows(20000) == 64 && palic::band_rows(65535) == 64,
+              "band rows by width");
+        const palic::Image im = make_image(6000, 200, 1, 7);  // 64-row bands, four of them
+        const auto packed = palic::compress(im, 2);
+        check((packed[8] | packed[9] << 8) == 64, "band height is stored in the header");
+        check(palic::decompress(packed, 3).rgb == im.rgb, "several short bands: round trip");
+    }
+    {   // LRN2 (no band field, 512-row bands) still decodes: for one band only the header differs.
+        const palic::Image im = make_image(130, 70, 1, 11);
+        auto d = palic::compress(im, 1);
+        d[3] = '2';
+        d.erase(d.begin() + 8, d.begin() + 10);
+        check(palic::decompress(d, 1).rgb == im.rgb, "LRN2 file decodes");
+    }
+    {
+        std::vector<uint8_t> d = palic::compress(make_image(17, 64, 0, 3), 1);
+        for (const int band : {0, 1, 63, 65, 100}) {
+            d[8] = uint8_t(band), d[9] = 0;
+            check(try_decode(d) == 1, "band height that is not a multiple of 64 must be an error");
+        }
     }
     random_cases(seeds, iterations);
     std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);

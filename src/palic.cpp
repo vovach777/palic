@@ -23,20 +23,26 @@
 // nothing needs to be normalised. Tiles change only the order of the residuals; the prediction
 // runs across tile borders, so tiles have no seams.
 //
-// Bands: the image is cut into bands of 512 rows (8 rows of tiles). A band is coded on its own:
-// its first row is predicted like row 0 of an image (from the left), and it has its own streams
-// and rANS states. The header indexes the streams of every band, so bands can be compressed and
-// decompressed in parallel. The seam costs one row in 512.
+// Bands: the image is cut into bands of rows. A band is coded on its own: its first row is
+// predicted like row 0 of an image (from the left), and it has its own streams and rANS states.
+// The header indexes the streams of every band, so bands can be compressed and decompressed in
+// parallel. The band height is a whole number of tile rows, stored in the header; the encoder
+// picks about 2 MiB of RGB per band (see band_rows), so wider images get shorter bands. That
+// bounds the decoder's scratch memory per thread.
 //
-// File format "LRN2" (all integers little-endian):
+// File format "LRN3" (all integers little-endian):
 //
 //   offset  size    field
-//   0       4       magic "LRN2"
+//   0       4       magic "LRN3"
 //   4       2       width
 //   6       2       height
-//   8       8 * nb  index: for each of the nb = ceil(height / 512) bands, the number of 32-bit
+//   8       2       band: rows per band, a non-zero multiple of 64
+//   10      8 * nb  index: for each of the nb = ceil(height / band) bands, the number of 32-bit
 //                   words in its chroma stream, then in its luma stream
 //   ...             the streams, band by band: chroma, then luma
+//
+// "LRN2" files have no band field (the index starts at offset 8) and bands of 512 rows. The
+// decoder reads both; the encoder writes LRN3.
 //
 // A stream holds the four final rANS states (high word first), then the words the encoder
 // emitted, in decoding order. Each window starts with its histogram, followed by its values.
@@ -73,10 +79,18 @@
 namespace palic {
 
 // Tiles of kTile x kTile pixels; a window is one full tile: W = 2^kWindowLog values.
-// Bands of kBand rows are coded independently (a whole number of tile rows).
 constexpr int kTile = 64;
-constexpr int kBand = 512;
-static_assert(kBand % kTile == 0, "a band is a whole number of tile rows");
+// Bands are coded independently; their height is a multiple of kTile and is stored in the file.
+constexpr size_t kBandBytes = size_t(2) << 20;  // the encoder's target: RGB bytes per band
+constexpr int kMaxBandRows = 0xFFFF / kTile * kTile;  // the header field is 16 bits
+constexpr int kLrn2Band = 512;                        // LRN2 files: fixed, not stored
+
+// The encoder's band height for an image of this width: at most kBandBytes of RGB, rounded down
+// to whole tile rows, and at least one tile row.
+static inline int band_rows(int width) {
+    const size_t rows = kBandBytes / (3 * size_t(width)) / kTile * kTile;
+    return int(std::max<size_t>(kTile, std::min<size_t>(rows, kMaxBandRows)));
+}
 constexpr int kWindowLog = 12;
 constexpr uint32_t kWindow = 1u << kWindowLog;
 static_assert(kTile * kTile == int(kWindow), "a full tile is one window");
@@ -682,18 +696,20 @@ std::vector<uint8_t> compress(const Image& im, int threads) {
     const int width = im.width, height = im.height;
     if (width < 1 || height < 1 || width > 65535 || height > 65535)
         throw std::runtime_error("image size must be 1..65535");
-    const int nb = (height + kBand - 1) / kBand;
+    const int band = band_rows(width);
+    const int nb = (height + band - 1) / band;
 
     std::vector<std::vector<uint32_t>> streams(2 * size_t(nb));  // band b: chroma 2b, luma 2b + 1
     parallel_for(nb, threads, [&](int b, int) {
-        const int y0 = b * kBand;
-        compress_band(im, y0, std::min(kBand, height - y0), streams[2 * size_t(b)], streams[2 * size_t(b) + 1]);
+        const int y0 = b * band;
+        compress_band(im, y0, std::min(band, height - y0), streams[2 * size_t(b)], streams[2 * size_t(b) + 1]);
     });
 
     // Header + index + streams.
-    std::vector<uint8_t> out = {'L', 'R', 'N', '2',
+    std::vector<uint8_t> out = {'L', 'R', 'N', '3',
                                 uint8_t(width), uint8_t(width >> 8),
-                                uint8_t(height), uint8_t(height >> 8)};
+                                uint8_t(height), uint8_t(height >> 8),
+                                uint8_t(band), uint8_t(band >> 8)};
     for (auto& s : streams) put_u32(out, uint32_t(s.size()));
     for (auto& s : streams) {
         const size_t at = out.size();
@@ -936,13 +952,18 @@ class Decoder {
 public:
     struct Size {
         int width, height;
+        int band;       // rows per band
+        size_t header;  // bytes before the stream index
+        int bands() const { return (height + band - 1) / band; }
         size_t bytes() const { return size_t(width) * height * 3; }
     };
 
     static Size size_of(const uint8_t* d, size_t size) {
-        if (size < kFixedHeader || std::memcmp(d, "LRN2", 4) != 0) throw std::runtime_error("not an LRN2 file");
-        const Size s{d[4] | d[5] << 8, d[6] | d[7] << 8};
+        const bool v3 = size >= 10 && std::memcmp(d, "LRN3", 4) == 0;
+        if (!v3 && !(size >= 8 && std::memcmp(d, "LRN2", 4) == 0)) throw std::runtime_error("not a PALIC file");
+        const Size s{d[4] | d[5] << 8, d[6] | d[7] << 8, v3 ? d[8] | d[9] << 8 : kLrn2Band, v3 ? size_t(10) : size_t(8)};
         if (s.width < 1 || s.height < 1) throw std::runtime_error("bad image size");
+        if (s.band < kTile || s.band % kTile != 0) throw std::runtime_error("bad band height");
         return s;
     }
 
@@ -966,16 +987,14 @@ public:
     void release() noexcept { arenas_.clear(); }
 
 private:
-    static constexpr size_t kFixedHeader = 8;
-
     Size parse(const uint8_t* d, size_t size) {
         const Size im = size_of(d, size);
-        const size_t ns = 2 * size_t((im.height + kBand - 1) / kBand);  // streams
-        if (size < kFixedHeader + 4 * ns) throw std::runtime_error("truncated file");
+        const size_t ns = 2 * size_t(im.bands());  // streams
+        if (size < im.header + 4 * ns) throw std::runtime_error("truncated file");
         streams_.resize(ns);
-        size_t at = kFixedHeader + 4 * ns;
+        size_t at = im.header + 4 * ns;
         for (size_t i = 0; i < ns; ++i) {
-            const uint8_t* p = d + kFixedHeader + 4 * i;
+            const uint8_t* p = d + im.header + 4 * i;
             const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
             if (len > (size - at) / 4) throw std::runtime_error("truncated file");
             if (len < 8) throw std::runtime_error("corrupt stream: truncated");  // four states, before any allocation
@@ -986,7 +1005,7 @@ private:
     }
 
     void run(const Size& im, uint8_t* out, int threads) {
-        const int nb = (im.height + kBand - 1) / kBand;
+        const int nb = im.bands();
         const size_t workers = size_t(std::max(1, std::min(threads, nb)));
         while (arenas_.size() < workers) arenas_.emplace_back(new RawArena);
 
@@ -994,16 +1013,16 @@ private:
         size_t need = 0;
         for (int b = 0; b < nb; ++b) {
             Carver c(nullptr);
-            BandScratch(c, im.width, std::min(kBand, im.height - b * kBand), streams_[2 * size_t(b)].len,
+            BandScratch(c, im.width, std::min(im.band, im.height - b * im.band), streams_[2 * size_t(b)].len,
                         streams_[2 * size_t(b) + 1].len);
             need = std::max(need, c.used());
         }
         for (size_t w = 0; w < workers; ++w) arenas_[w]->reserve(need);
 
         parallel_for(nb, threads, [&](int b, int w) {
-            const int y0 = b * kBand;
+            const int y0 = b * im.band;
             decompress_band(streams_[2 * size_t(b)], streams_[2 * size_t(b) + 1], im.width, y0,
-                            std::min(kBand, im.height - y0), out, *arenas_[size_t(w)]);
+                            std::min(im.band, im.height - y0), out, *arenas_[size_t(w)]);
         });
     }
 
@@ -1082,7 +1101,7 @@ int main(int argc, char** argv) {
                      "usage: palic c in.ppm out.lrn [-t N]\n"
                      "       palic d in.lrn out.ppm [-t N]\n"
                      "       palic bench [-t N] a.ppm b.ppm ...\n"
-                     "       -t N: N threads over bands of 512 rows (default 1)\n");
+                     "       -t N: N threads over bands (default 1)\n");
         return 1;
     }
     const std::string mode = argv[1];
