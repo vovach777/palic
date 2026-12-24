@@ -67,6 +67,7 @@
 #include <thread>
 #include <vector>
 
+#include "arena.hpp"
 #include "rgb.hpp"  // conv::convert_to_plannar_line_8to16_48: 16 RGB pixels -> U, V, Y (SIMD)
 
 namespace palic {
@@ -562,7 +563,7 @@ static void predict_row(const int16_t* __restrict cur, const int16_t* __restrict
 
 struct Image {
     int width = 0, height = 0;
-    std::vector<uint8_t> rgb;  // interleaved, width * height * 3 bytes
+    UninitVector<uint8_t> rgb;  // interleaved, width * height * 3 bytes
 };
 
 static Image read_ppm(const char* path) {
@@ -602,22 +603,23 @@ static Image read_ppm(const char* path) {
     return im;
 }
 
-// Run fn(0) .. fn(count - 1) on up to `threads` threads; each thread takes the next index.
+// Run fn(i, worker) for i = 0 .. count - 1 on up to `threads` threads; each thread takes the next
+// index. worker is 0 .. threads - 1 and no two threads share one.
 // The first exception thrown is passed on to the caller.
 template <class F>
 static void parallel_for(int count, int threads, F fn) {
     threads = std::max(1, std::min(threads, count));
     if (threads == 1) {
-        for (int i = 0; i < count; ++i) fn(i);
+        for (int i = 0; i < count; ++i) fn(i, 0);
         return;
     }
     std::atomic<int> next{0};
     std::exception_ptr error;
     std::mutex error_lock;
-    auto worker = [&]() {
+    auto worker = [&](int w) {
         for (int i; (i = next.fetch_add(1)) < count;) {
             try {
-                fn(i);
+                fn(i, w);
             } catch (...) {
                 std::lock_guard<std::mutex> g(error_lock);
                 if (!error) error = std::current_exception();
@@ -625,8 +627,8 @@ static void parallel_for(int count, int threads, F fn) {
         }
     };
     std::vector<std::thread> pool;
-    for (int t = 1; t < threads; ++t) pool.emplace_back(worker);
-    worker();
+    for (int t = 1; t < threads; ++t) pool.emplace_back(worker, t);
+    worker(0);
     for (auto& t : pool) t.join();
     if (error) std::rethrow_exception(error);
 }
@@ -683,7 +685,7 @@ std::vector<uint8_t> compress(const Image& im, int threads) {
     const int nb = (height + kBand - 1) / kBand;
 
     std::vector<std::vector<uint32_t>> streams(2 * size_t(nb));  // band b: chroma 2b, luma 2b + 1
-    parallel_for(nb, threads, [&](int b) {
+    parallel_for(nb, threads, [&](int b, int) {
         const int y0 = b * kBand;
         compress_band(im, y0, std::min(kBand, height - y0), streams[2 * size_t(b)], streams[2 * size_t(b) + 1]);
     });
@@ -736,23 +738,25 @@ static inline void tr16s(v16s* m) {
         m[i] = SV(a, b, 0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30); m[i + 1] = SV(a, b, 1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31); }
 }
 // img: tw x th, stride tw; z: residuals (zigzag) in raster order
+// Eb, Ob: 16 rows of tw + 64 values; Tb: tw + 2 values. Contents on entry are arbitrary.
 template <bool NINE>
-static void recon_wave(int16_t* img, int tw, int th, const uint16_t* z) {
-    static thread_local std::vector<int16_t> Eb, Ob, Tb; const int RS = tw + 64;   // padded rows [-32, tw + 32)
-    Eb.assign(size_t(RS) * 16, 0); Ob.resize(size_t(RS) * 16); Tb.assign(size_t(tw) + 2, 0);
+static void recon_wave(int16_t* img, int tw, int th, const uint16_t* z, int16_t* Eb, int16_t* Ob, int16_t* Tb) {
+    const int RS = tw + 64;   // padded rows [-32, tw + 32)
+    std::memset(Eb, 0, size_t(RS) * 16 * 2);
+    std::memset(Tb, 0, (size_t(tw) + 2) * 2);
     const v16s K = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, lane0 = K == 0;
     for (int y0 = 0; y0 < th; y0 += 16) {
         const int R = std::min(16, th - y0), steps = tw + R - 1;
-        for (int k = 0; k < R; ++k) { const uint16_t* zr = z + size_t(y0 + k) * tw; int16_t* e = Eb.data() + size_t(k) * RS + 32;
+        for (int k = 0; k < R; ++k) { const uint16_t* zr = z + size_t(y0 + k) * tw; int16_t* e = Eb + size_t(k) * RS + 32;
             for (int x = 0; x < tw; ++x) e[x] = int16_t(int(zr[x] >> 1) ^ -int(zr[x] & 1)); }
-        for (int k = R; k < 16; ++k) std::fill(Eb.data() + size_t(k) * RS, Eb.data() + size_t(k + 1) * RS, int16_t(0));
-        int16_t* Tp = Tb.data() + 1;                                              // Tp[-1] = 0, Tp[tw] = 0
+        for (int k = R; k < 16; ++k) std::fill(Eb + size_t(k) * RS, Eb + size_t(k + 1) * RS, int16_t(0));
+        int16_t* Tp = Tb + 1;                                              // Tp[-1] = 0, Tp[tw] = 0
         if (y0) std::memcpy(Tp, img + size_t(y0 - 1) * tw, size_t(tw) * 2);
         const bool first = y0 == 0;
         v16s P1 = {}, P2 = {};
         for (int t0 = 0; t0 < steps; t0 += 16) {
             v16s m[16];
-            for (int k = 0; k < 16; ++k) std::memcpy(&m[k], Eb.data() + size_t(k) * RS + 32 + t0 - k, 32);
+            for (int k = 0; k < 16; ++k) std::memcpy(&m[k], Eb + size_t(k) * RS + 32 + t0 - k, 32);
             tr16s(m);                                                             // m[j] = residuals of step t0 + j
             for (int j = 0; j < 16; ++j) {
                 const int t = t0 + j, tb = std::min(t, tw), tc = std::min(t - 1, tw);
@@ -768,58 +772,102 @@ static void recon_wave(int16_t* img, int tw, int th, const uint16_t* z) {
                 P2 = P1; P1 = v; m[j] = v;
             }
             tr16s(m);                                                             // m[k] = row k at x = t0 - k ..
-            for (int k = 0; k < 16; ++k) std::memcpy(Ob.data() + size_t(k) * RS + 32 + t0 - k, &m[k], 32);
+            for (int k = 0; k < 16; ++k) std::memcpy(Ob + size_t(k) * RS + 32 + t0 - k, &m[k], 32);
         }
-        for (int k = 0; k < R; ++k) std::memcpy(img + size_t(y0 + k) * tw, Ob.data() + size_t(k) * RS + 32, size_t(tw) * 2);
+        for (int k = 0; k < R; ++k) std::memcpy(img + size_t(y0 + k) * tw, Ob + size_t(k) * RS + 32, size_t(tw) * 2);
     }
 }
 #undef SV
 #endif
 
-// A stream as decompress keeps it: its words, then kMaxWindowWords spare zero words.
-struct Stream {
-    std::vector<uint32_t> words;
-    size_t len = 0;  // words of the stream itself
-    const uint32_t* begin() const { return words.data(); }
-    const uint32_t* end() const { return words.data() + len; }
+// Everything one worker needs for one band, carved out of its arena.
+struct BandScratch {
+    uint32_t *chroma, *luma;  // copies of the two streams, each followed by kMaxWindowWords zero words
+    uint16_t *S, *zU, *zY;    // decoded planes in tile order, padded by one window
+#if defined(PALIC_WAVE)
+    uint16_t *ru, *rv, *rl;   // residuals in raster order
+    int16_t *pu, *pv, *pl;    // reconstructed planes
+    int16_t *Eb, *Ob, *Tb;    // recon_wave
+#else
+    int16_t* rows[3][2];      // per plane: the current row and the one above
+    uint16_t *zu, *zv, *zl;   // one row of residuals
+#endif
+
+    BandScratch(Carver& c, int width, int bh, size_t chroma_len, size_t luma_len) {
+        const size_t n = size_t(width) * bh;
+        chroma = c.take<uint32_t>(chroma_len + kMaxWindowWords);
+        luma = c.take<uint32_t>(luma_len + kMaxWindowWords);
+        for (uint16_t** p : {&S, &zU, &zY}) *p = c.take<uint16_t>(n + kWindow);
+#if defined(PALIC_WAVE)
+        for (uint16_t** p : {&ru, &rv, &rl}) *p = c.take<uint16_t>(n);
+        for (int16_t** p : {&pu, &pv, &pl}) *p = c.take<int16_t>(n);
+        Eb = c.take<int16_t>(size_t(width + 64) * 16);
+        Ob = c.take<int16_t>(size_t(width + 64) * 16);
+        Tb = c.take<int16_t>(size_t(width) + 2);
+#else
+        for (auto& plane : rows)
+            for (auto& r : plane) r = c.take<int16_t>(size_t(width) + 16);
+        for (uint16_t** p : {&zu, &zv, &zl}) *p = c.take<uint16_t>(width);
+#endif
+    }
 };
 
-static void decompress_band(const Stream& chroma, const Stream& luma, int y0, int bh, Image& im) {
-    const int width = im.width;
+// A stream as it lies in the input.
+struct Stream {
+    const uint8_t* data;
+    size_t len;  // words
+};
+
+static void load_stream(uint32_t* dst, const Stream& s) {
+    std::memcpy(dst, s.data, s.len * 4);
+    std::memset(dst + s.len, 0, kMaxWindowWords * 4);
+}
+
+static void decompress_band(const Stream& chroma, const Stream& luma, int width, int y0, int bh, uint8_t* out,
+                            RawArena& arena) {
+    Carver measure(nullptr);
+    BandScratch(measure, width, bh, chroma.len, luma.len);
+    uint8_t* base = arena.reserve(measure.used());
+#if defined(PALIC_POISON)  // test hook: nothing may depend on what the arena held before
+    Carver(base).take<uint8_t>(measure.used() - kRedZone);
+    std::memset(base, 0xAB, measure.used() - kRedZone);
+#endif
+    Carver carve(base);
+    const BandScratch m(carve, width, bh, chroma.len, luma.len);
     const size_t n = size_t(width) * bh;
 
     // 1. Entropy-decode the two planes (tile order, room for the padded last window).
-    const size_t padded = n + kWindow;
-    std::vector<uint16_t> S(padded), zU(padded), zY(padded);
-    decode_plane<true>(chroma.begin(), chroma.end(), n, S.data(), zU.data());
-    decode_plane<false>(luma.begin(), luma.end(), n, zY.data(), nullptr);
+    load_stream(m.chroma, chroma);
+    load_stream(m.luma, luma);
+    const uint16_t *S = m.S, *zU = m.zU, *zY = m.zY;
+    decode_plane<true>(m.chroma, m.chroma + chroma.len, n, m.S, m.zU);
+    decode_plane<false>(m.luma, m.luma + luma.len, n, m.zY, nullptr);
 
 #if defined(PALIC_WAVE)
     // 2. Residuals from tile order to raster order, then MED as a wave per plane, then the inverse RCT by rows.
-    std::vector<uint16_t> ru(n), rv(n), rl(n);
+    uint16_t *ru = m.ru, *rv = m.rv, *rl = m.rl;
     for (int y = 0; y < bh; ++y)
         for_each_segment(y, width, bh, [&](int x0, int len, size_t pos) {
             const size_t o = size_t(y) * width + x0;
             for (int i = 0; i < len; ++i) { ru[o + i] = zU[pos + i]; rv[o + i] = uint16_t(S[pos + i] - zU[pos + i]); }
             std::memcpy(&rl[o], &zY[pos], size_t(len) * 2);
         });
-    std::vector<int16_t> pu(n), pv(n), pl(n);
-    recon_wave<true>(pu.data(), width, bh, ru.data());
-    recon_wave<true>(pv.data(), width, bh, rv.data());
-    recon_wave<false>(pl.data(), width, bh, rl.data());
+    int16_t *pu = m.pu, *pv = m.pv, *pl = m.pl;
+    recon_wave<true>(pu, width, bh, ru, m.Eb, m.Ob, m.Tb);
+    recon_wave<true>(pv, width, bh, rv, m.Eb, m.Ob, m.Tb);
+    recon_wave<false>(pl, width, bh, rl, m.Eb, m.Ob, m.Tb);
     for (int y = 0; y < bh; ++y) {
         const size_t o = size_t(y) * width;
-        irct_row(pu.data() + o, pv.data() + o, pl.data() + o, width, im.rgb.data() + size_t(y0 + y) * width * 3);
+        irct_row(pu + o, pv + o, pl + o, width, out + size_t(y0 + y) * width * 3);
     }
 }
 #else
     // 2. Undo the prediction and the RCT, row by row. Along a row every pixel needs its left
     //    neighbour, so each plane is a serial chain; the three planes run in the same loop to
     //    keep three independent chains in flight.
-    std::vector<int16_t> rows[3][2];
-    for (auto& plane : rows)
-        for (auto& r : plane) r.assign(width + 16, 0);
-    std::vector<uint16_t> zu(width), zv(width), zl(width);
+    for (auto& plane : m.rows)
+        for (int16_t* r : plane) std::memset(r, 0, (size_t(width) + 16) * 2);
+    uint16_t *zu = m.zu, *zv = m.zv, *zl = m.zl;
 
     auto unzigzag = [](uint16_t q) { return int(q >> 1) ^ -int(q & 1); };
     auto wrap9 = [](int v) { return int16_t(((v + 256) & 511) - 256); };  // to -256..255
@@ -835,12 +883,12 @@ static void decompress_band(const Stream& chroma, const Stream& luma, int y0, in
             std::memcpy(&zl[x0], &zY[pos], size_t(len) * 2);
         });
 
-        int16_t* u = rows[0][y & 1].data();
-        int16_t* v = rows[1][y & 1].data();
-        int16_t* l = rows[2][y & 1].data();  // luma (Y)
-        const int16_t* u_up = rows[0][(y + 1) & 1].data();
-        const int16_t* v_up = rows[1][(y + 1) & 1].data();
-        const int16_t* l_up = rows[2][(y + 1) & 1].data();
+        int16_t* u = m.rows[0][y & 1];
+        int16_t* v = m.rows[1][y & 1];
+        int16_t* l = m.rows[2][y & 1];  // luma (Y)
+        const int16_t* u_up = m.rows[0][(y + 1) & 1];
+        const int16_t* v_up = m.rows[1][(y + 1) & 1];
+        const int16_t* l_up = m.rows[2][(y + 1) & 1];
 
         // Column 0: predicted from the pixel above (0 on the band's first row).
         int a0, a1, a2;  // the left neighbours of the next pixel
@@ -876,48 +924,94 @@ static void decompress_band(const Stream& chroma, const Stream& luma, int y0, in
                 l[x] = int16_t(a2);
             }
         }
-        irct_row(u, v, l, width, im.rgb.data() + size_t(y0 + y) * width * 3);
+        irct_row(u, v, l, width, out + size_t(y0 + y) * width * 3);
     }
 }
 #endif
 
-Image decompress(const std::vector<uint8_t>& d, int threads) {
-    constexpr size_t kFixedHeader = 8;
-    if (d.size() < kFixedHeader || std::memcmp(d.data(), "LRN2", 4) != 0)
-        throw std::runtime_error("not an LRN2 file");
+// Decoder context: owns one scratch arena per worker and keeps them between calls, so a caller that
+// decodes many images allocates only when an image needs more than any before it. One context must
+// not be used from two threads at once.
+class Decoder {
+public:
+    struct Size {
+        int width, height;
+        size_t bytes() const { return size_t(width) * height * 3; }
+    };
 
-    Image im;
-    im.width = d[4] | d[5] << 8;
-    im.height = d[6] | d[7] << 8;
-    const int width = im.width, height = im.height;
-    if (width < 1 || height < 1) throw std::runtime_error("bad image size");
-    const int nb = (height + kBand - 1) / kBand;
-    const size_t ns = 2 * size_t(nb);  // streams
-    if (d.size() < kFixedHeader + 4 * ns) throw std::runtime_error("truncated file");
-
-    // Index -> one copy of every stream, each followed by the spare zero words that let a
-    // corrupt stream be caught at the end of a window (see decode_plane).
-    std::vector<Stream> streams(ns);
-    size_t at = kFixedHeader + 4 * ns;
-    for (size_t i = 0; i < ns; ++i) {
-        const uint8_t* p = d.data() + kFixedHeader + 4 * i;
-        const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
-        if (len > (d.size() - at) / 4) throw std::runtime_error("truncated file");
-        if (len < 8) throw std::runtime_error("corrupt stream: truncated");  // four states, before any allocation
-        streams[i].words.assign(len + kMaxWindowWords, 0);
-        streams[i].len = len;
-        std::memcpy(streams[i].words.data(), d.data() + at, len * 4);
-        at += len * 4;
+    static Size size_of(const uint8_t* d, size_t size) {
+        if (size < kFixedHeader || std::memcmp(d, "LRN2", 4) != 0) throw std::runtime_error("not an LRN2 file");
+        const Size s{d[4] | d[5] << 8, d[6] | d[7] << 8};
+        if (s.width < 1 || s.height < 1) throw std::runtime_error("bad image size");
+        return s;
     }
 
-    im.rgb.resize(size_t(width) * height * 3);
-    parallel_for(nb, threads, [&](int b) {
-        const int y0 = b * kBand;
-        decompress_band(streams[2 * size_t(b)], streams[2 * size_t(b) + 1], y0,
-                        std::min(kBand, height - y0), im);
-    });
-    return im;
-}
+    // out: size_of(d, size).bytes() of interleaved RGB.
+    void decode_into(const uint8_t* d, size_t size, uint8_t* out, size_t out_cap, int threads = 1) {
+        const Size im = parse(d, size);
+        if (out_cap < im.bytes()) throw std::runtime_error("output buffer too small");
+        run(im, out, threads);
+    }
+
+    Image decode(const std::vector<uint8_t>& d, int threads = 1) {
+        const Size s = parse(d.data(), d.size());  // the whole index is checked before the image is allocated
+        Image im;
+        im.width = s.width, im.height = s.height;
+        im.rgb.resize(s.bytes());
+        run(s, im.rgb.data(), threads);
+        return im;
+    }
+
+    // Give the scratch memory back to the system.
+    void release() noexcept { arenas_.clear(); }
+
+private:
+    static constexpr size_t kFixedHeader = 8;
+
+    Size parse(const uint8_t* d, size_t size) {
+        const Size im = size_of(d, size);
+        const size_t ns = 2 * size_t((im.height + kBand - 1) / kBand);  // streams
+        if (size < kFixedHeader + 4 * ns) throw std::runtime_error("truncated file");
+        streams_.resize(ns);
+        size_t at = kFixedHeader + 4 * ns;
+        for (size_t i = 0; i < ns; ++i) {
+            const uint8_t* p = d + kFixedHeader + 4 * i;
+            const size_t len = p[0] | p[1] << 8 | p[2] << 16 | size_t(p[3]) << 24;
+            if (len > (size - at) / 4) throw std::runtime_error("truncated file");
+            if (len < 8) throw std::runtime_error("corrupt stream: truncated");  // four states, before any allocation
+            streams_[i] = {d + at, len};
+            at += len * 4;
+        }
+        return im;
+    }
+
+    void run(const Size& im, uint8_t* out, int threads) {
+        const int nb = (im.height + kBand - 1) / kBand;
+        const size_t workers = size_t(std::max(1, std::min(threads, nb)));
+        while (arenas_.size() < workers) arenas_.emplace_back(new RawArena);
+
+        // Size every arena for the largest band up front: any worker may get any band.
+        size_t need = 0;
+        for (int b = 0; b < nb; ++b) {
+            Carver c(nullptr);
+            BandScratch(c, im.width, std::min(kBand, im.height - b * kBand), streams_[2 * size_t(b)].len,
+                        streams_[2 * size_t(b) + 1].len);
+            need = std::max(need, c.used());
+        }
+        for (size_t w = 0; w < workers; ++w) arenas_[w]->reserve(need);
+
+        parallel_for(nb, threads, [&](int b, int w) {
+            const int y0 = b * kBand;
+            decompress_band(streams_[2 * size_t(b)], streams_[2 * size_t(b) + 1], im.width, y0,
+                            std::min(kBand, im.height - y0), out, *arenas_[size_t(w)]);
+        });
+    }
+
+    std::vector<std::unique_ptr<RawArena>> arenas_;
+    std::vector<Stream> streams_;
+};
+
+Image decompress(const std::vector<uint8_t>& d, int threads) { return Decoder().decode(d, threads); }
 
 }  // namespace palic
 
@@ -936,7 +1030,8 @@ static std::vector<uint8_t> read_file(const char* path) {
     return v;
 }
 
-static void write_file(const char* path, const std::string& header, const std::vector<uint8_t>& data) {
+template <class Bytes>
+static void write_file(const char* path, const std::string& header, const Bytes& data) {
     FILE* f = std::fopen(path, "wb");
     if (!f) throw std::runtime_error("cannot open output");
     const bool ok = std::fwrite(header.data(), 1, header.size(), f) == header.size() &&

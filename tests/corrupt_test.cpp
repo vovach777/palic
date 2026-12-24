@@ -201,6 +201,24 @@ int main(int argc, char** argv) {
         }
         check(rejected, "huge header over empty streams: rejected without allocating");
     }
+    {   // One context over images of different sizes: growing, shrinking, after corrupt input, threaded.
+        palic::Decoder dec;
+        const int sizes[][2] = {{130, 70}, {7, 3}, {300, 1100}, {1, 1}, {65, 513}, {300, 1100}, {17, 64}};
+        for (int round = 0; round < 2; ++round)
+            for (const auto& wh : sizes) {
+                const palic::Image im = make_image(wh[0], wh[1], round + 1, uint64_t(wh[0]) + wh[1]);
+                auto packed = palic::compress(im, 1);
+                check(dec.decode(packed, 3).rgb == im.rgb, "reused context: round trip");
+                std::vector<uint8_t> out(im.rgb.size());
+                dec.decode_into(packed.data(), packed.size(), out.data(), out.size(), 1);
+                check(std::equal(out.begin(), out.end(), im.rgb.begin()), "reused context: decode_into");
+                for (size_t i = packed.size() / 2; i < packed.size(); ++i) packed[i] = 0xff;
+                try {
+                    dec.decode(packed, 3);
+                } catch (const std::runtime_error&) {
+                }
+            }
+    }
     random_cases(seeds, iterations);
     std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
     return failures ? 1 : 0;

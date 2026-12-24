@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 set(LLR_ARCH "" CACHE STRING "target ISA")
 
 add_executable(p-conv src/main.cpp src/netpbm.hpp src/profiling.hpp src/rgb.hpp src/avx2.h)
-add_executable(palic src/palic.cpp src/rgb.hpp src/avx2.h)
+add_executable(palic src/palic.cpp src/arena.hpp src/rgb.hpp src/avx2.h)
 target_link_libraries(palic PRIVATE Threads::Threads)
 # Decoder robustness on corrupt input; most useful built with -fsanitize=address,undefined.
 add_executable(corrupt_test tests/corrupt_test.cpp)
